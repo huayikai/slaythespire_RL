@@ -6,7 +6,7 @@ import torch
 from sts_rl import StsVecEnv, native as N
 from sts_rl.vec import random_actions
 from .model import LAYOUT, EntityPolicy, distribution, public_map
-from .train import Rollout, compute_gae, summarize
+from .train import Rollout, compute_dual_gae, compute_gae, summarize
 
 
 def check_action_references(model):
@@ -46,6 +46,80 @@ def check_gae():
     advantages, returns = compute_gae(rewards, values, next_values, term, trunc, 0.5, 1.0)
     np.testing.assert_allclose(advantages, [[4.5, 2], [7, 2], [6.5, 6.5]])
     np.testing.assert_array_equal(advantages, returns)
+
+
+def check_dual_gae():
+    rewards = np.repeat(np.arange(1, 6, dtype=np.float32)[:, None], 3, axis=1)
+    values = rewards * 10
+    next_values = values + 10
+    term = np.zeros_like(values, dtype=bool)
+    trunc = term.copy()
+    battle = np.ones_like(term)
+    combat_cut = term.copy()
+    term[2, 2] = True
+    trunc[1, 1] = True
+    next_values[1, 1] = 7
+    battle[[0, 3]] = False
+    combat_cut[2] = True
+
+    advantages, returns = compute_dual_gae(rewards, values, next_values, term, trunc, battle,
+                                           combat_cut, gamma=0.5, lam=0.5, macro_lam=0.5)
+    # The three slots exercise a mid-fight rollout boundary, a time limit, and a true terminal.
+    expected = [[50.5, 0, -4], [-4.75, -14.5, -9.75], [-7, -7, -27], [29, 29, 29], [-15, -15, -15]]
+    np.testing.assert_allclose(advantages, expected)
+    np.testing.assert_allclose(returns, values + expected)
+
+
+@torch.no_grad()
+def check_action_previews(model):
+    env = StsVecEnv(n=4, threads=2, copy=False)
+    obs, info = env.reset(seed=42)
+    assert not env.action_previews().any()
+    preview_model = EntityPolicy(d=32, layers=1, heads=4, action_preview=True).eval()
+    weights = model.state_dict()
+    weights['preview_projection.weight'] = preview_model.preview_projection.weight.detach()
+    preview_model.load_state_dict(weights)
+    rng = np.random.default_rng(123)
+    checked = set()
+    player_start = LAYOUT['player'][0]
+    enemy_start, _, enemy_width = LAYOUT['monsters']
+    for _ in range(40):
+        preview = env.action_previews()
+        mask = info['mask'].astype(bool)
+        assert not preview[~mask].any()
+        for slot in np.flatnonzero(mask[:, N.ACT_END_TURN]):
+            battle = env.env(int(slot))
+            np.testing.assert_array_equal(battle.action_previews(), preview[slot])
+            monsters = obs[slot, enemy_start:enemy_start + 5 * enemy_width].reshape(5, enemy_width)
+            alive = (monsters[:, 0] != 0) & (monsters[:, 4] == 0)
+            if preview[slot, N.ACT_END_TURN, 0]:
+                visible_damage = np.sum(monsters[alive, 8] * monsters[alive, 9])
+                incoming = max(0, visible_damage - obs[slot, player_start + 2])
+                assert preview[slot, N.ACT_END_TURN, 4] == incoming
+                if incoming > 0:
+                    checked.add('incoming')
+            # Check actual state deltas on independent copies of first-fight decisions.
+            if obs[slot, 3] != 1:
+                continue
+            for action in np.flatnonzero(preview[slot, :N.ACT_POTION, 0]):
+                _, hp_loss, depleted, block, _ = preview[slot, action]
+                branch = battle.clone()
+                assert branch.step(int(action))
+                after = branch.observe()
+                if block > 0 and after[7]:
+                    assert after[player_start + 2] - obs[slot, player_start + 2] == block
+                    checked.add('block')
+                if hp_loss > 0:
+                    hp_index = enemy_start + (action % 5) * enemy_width + 1
+                    assert obs[slot, hp_index] - after[hp_index] == hp_loss
+                    assert bool(depleted) == (after[hp_index] == 0)
+                    checked.add('hit')
+        if {'block', 'hit', 'incoming'} <= checked:
+            x, m = torch.from_numpy(obs), torch.from_numpy(mask)
+            torch.testing.assert_close(model(x, m), preview_model(x, m, torch.from_numpy(preview)), atol=0, rtol=0)
+            return
+        obs, _, _, _, info = env.step(random_actions(mask, rng))
+    raise AssertionError(f'Missing preview cases: {checked}')
 
 
 def check_episode_metrics():
@@ -123,11 +197,14 @@ def main():
     model = EntityPolicy(d=32, layers=1, heads=4).eval()
     check_action_references(model)
     check_gae()
+    check_dual_gae()
     check_episode_metrics()
     check_rollout(model)
     model.eval()
+    if getattr(N, 'ACTION_PREVIEW_VERSION', None) == 1:
+        check_action_previews(model)
     screens = check_public_and_rollouts(model)
-    print(f'PASS: candidate references, GAE, episode metrics, rollout log probabilities, A20 observations ({screens})')
+    print(f'PASS: candidate references, single and dual GAE, episode metrics, rollout log probabilities, A20 observations ({screens})')
 
 
 if __name__ == '__main__':

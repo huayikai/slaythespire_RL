@@ -12,17 +12,19 @@ import torch
 from torch.nn import functional as F
 
 from sts_rl import StsVecEnv, RewardConfig, native as N, run_seed
-from .model import build_model, distribution, env_signature
+from .model import ACTION_PREVIEW_W, BATTLE_COL, LAYOUT, SCREEN, SCREEN_COL, build_model, distribution, env_signature
 
 
 def as_tensor(x, device):
     return torch.as_tensor(x, device=device)
 
 
-def compute_gae(rewards, values, next_values, terminated, truncated, gamma, lam):
+def compute_gae(rewards, values, next_values, terminated, truncated, gamma, lam, trace_cut=None):
     next_values = np.where(terminated, 0.0, next_values)
     deltas = rewards + gamma * next_values - values
     keep = ~(terminated | truncated)
+    if trace_cut is not None:
+        keep &= ~trace_cut
     advantages = np.empty_like(values)
     carry = np.zeros(values.shape[1], dtype=np.float32)
     for t in range(len(rewards) - 1, -1, -1):
@@ -31,8 +33,39 @@ def compute_gae(rewards, values, next_values, terminated, truncated, gamma, lam)
     return advantages, advantages + values
 
 
+def compute_dual_gae(rewards, values, next_values, terminated, truncated, battle, combat_cut,
+                     gamma, lam, macro_lam):
+    advantages, _ = compute_gae(rewards, values, next_values, terminated, truncated, gamma, lam, combat_cut)
+
+    # For each slot, walk back to the previous non-combat decision. Sum the intervening
+    # rewards without a per-action discount, cutting at episode and rollout boundaries.
+    interval_reward = np.zeros_like(values[0])
+    next_macro_value = next_values[-1].copy()
+    macro_carry = np.zeros_like(interval_reward)
+    for t in range(len(rewards) - 1, -1, -1):
+        ended = terminated[t] | truncated[t]
+        interval_reward[ended] = 0
+        macro_carry[ended] = 0
+        next_macro_value[ended] = np.where(terminated[t, ended], 0.0, next_values[t, ended])
+        interval_reward += rewards[t]
+        macro = ~battle[t]
+        macro_carry[macro] = (interval_reward[macro] + next_macro_value[macro] - values[t, macro]
+                              + macro_lam * macro_carry[macro])
+        advantages[t, macro] = macro_carry[macro]
+        interval_reward[macro] = 0
+        next_macro_value[macro] = values[t, macro]
+
+    return advantages, advantages + values
+
+
+def normalize_advantage(advantage):
+    if advantage.size < 2:
+        return advantage
+    return (advantage - advantage.mean()) / max(float(advantage.std()), 1e-8)
+
+
 class Rollout:
-    def __init__(self, steps, n):
+    def __init__(self, steps, n, action_preview=False):
         shape = (steps, n)
         self.obs = np.empty((*shape, N.OBS_SIZE), dtype=np.float32)
         self.masks = np.empty((*shape, N.N_ACTIONS), dtype=np.bool_)
@@ -43,6 +76,7 @@ class Rollout:
         self.term = np.empty(shape, dtype=np.bool_)
         self.trunc = np.empty(shape, dtype=np.bool_)
         self.trunc_values = np.zeros(shape, dtype=np.float32)
+        self.previews = np.empty((*shape, N.N_ACTIONS, ACTION_PREVIEW_W), dtype=np.float32) if action_preview else None
 
     @torch.no_grad()
     def collect(self, env, model, obs, mask, device):
@@ -53,7 +87,11 @@ class Rollout:
             self.obs[t] = obs
             self.masks[t] = mask
             mask_t = as_tensor(self.masks[t], device)
-            logits, values = model(as_tensor(self.obs[t], device), mask_t)
+            previews = None
+            if self.previews is not None:
+                self.previews[t] = env.action_previews()
+                previews = as_tensor(self.previews[t], device)
+            logits, values = model(as_tensor(self.obs[t], device), mask_t, previews)
             dist = distribution(logits, mask_t)
             action = dist.sample()
             self.actions[t] = action.cpu().numpy()
@@ -68,16 +106,33 @@ class Rollout:
             episodes.extend(info['episodes'])
         return obs, mask, model.value(as_tensor(obs, device)).cpu().numpy(), episodes
 
-    def targets(self, last, gamma, lam):
+    def targets(self, last, gamma, lam, macro_lam=None):
         next_values = np.concatenate((self.values[1:], last[None]), axis=0)
         next_values[self.trunc] = self.trunc_values[self.trunc]
+        if macro_lam is not None:
+            battle = self.obs[..., BATTLE_COL].astype(bool)
+            on_map = self.obs[..., SCREEN_COL] == SCREEN['MAP']
+            floors = self.obs[..., LAYOUT['global'][0] + 3]
+            turns = self.obs[..., LAYOUT['player'][0] + 4]
+            combat_cut = np.zeros_like(battle)
+            new_fight = battle[1:] & (~battle[:-1] | (floors[1:] != floors[:-1]) | (turns[1:] < turns[:-1]))
+            combat_cut[:-1] = on_map[1:] | new_fight
+            return compute_dual_gae(self.rewards, self.values, next_values, self.term, self.trunc, battle,
+                                    combat_cut, gamma, lam, macro_lam)
         return compute_gae(self.rewards, self.values, next_values, self.term, self.trunc, gamma, lam)
 
 
 def optimize(model, optimizer, batch, last, cfg, device, rng):
-    advantage, returns = batch.targets(last, cfg.gamma, cfg.gae_lambda)
-    advantage = (advantage - advantage.mean()) / max(float(advantage.std()), 1e-8)
+    macro_lam = cfg.macro_gae_lambda if cfg.dual_gae else None
+    advantage, returns = batch.targets(last, cfg.gamma, cfg.gae_lambda, macro_lam)
+    if cfg.dual_gae:
+        battle = batch.obs[..., BATTLE_COL].astype(bool)
+        advantage[battle] = normalize_advantage(advantage[battle])
+        advantage[~battle] = normalize_advantage(advantage[~battle])
+    else:
+        advantage = (advantage - advantage.mean()) / max(float(advantage.std()), 1e-8)
     total = batch.actions.size
+    previews = None if batch.previews is None else batch.previews.reshape(total, N.N_ACTIONS, ACTION_PREVIEW_W)
     arrays = (batch.obs.reshape(total, N.OBS_SIZE), batch.masks.reshape(total, N.N_ACTIONS),
               batch.actions.ravel(), batch.logps.ravel(), advantage.ravel(), returns.ravel())
     sums = np.zeros(7, dtype=np.float64)
@@ -88,15 +143,21 @@ def optimize(model, optimizer, batch, last, cfg, device, rng):
         for start in range(0, total, cfg.minibatch):
             idx = order[start:start + cfg.minibatch]
             obs, mask, action, old_logp, adv, target = (as_tensor(x[idx], device) for x in arrays)
-            logits, value = model(obs, mask)
+            preview = None if previews is None else as_tensor(previews[idx], device)
+            logits, value = model(obs, mask, preview)
             dist = distribution(logits, mask)
             log_ratio = dist.log_prob(action) - old_logp
             ratio = log_ratio.exp()
             clipped = ratio.clamp(1.0 - cfg.clip, 1.0 + cfg.clip)
             policy_loss = -torch.minimum(ratio * adv, clipped * adv).mean()
             value_loss = F.mse_loss(value, target)
-            entropy = dist.entropy().mean()
-            loss = policy_loss + cfg.value_coef * value_loss - cfg.entropy_coef * entropy
+            action_entropy = dist.entropy()
+            entropy = action_entropy.mean()
+            entropy_bonus = cfg.entropy_coef * entropy
+            if cfg.dual_gae:
+                entropy_coef = torch.where(obs[:, BATTLE_COL].bool(), cfg.entropy_coef, cfg.macro_entropy_coef)
+                entropy_bonus = (entropy_coef * action_entropy).mean()
+            loss = policy_loss + cfg.value_coef * value_loss - entropy_bonus
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm, error_if_nonfinite=True)
@@ -178,7 +239,8 @@ def evaluate(model, cfg, episodes, seed, device):
         pending = n
         while pending:
             mask = as_tensor(info['mask'], device).bool()
-            logits, _ = model(as_tensor(obs, device), mask)
+            preview = as_tensor(env.action_previews(), device) if getattr(cfg, 'action_preview', False) else None
+            logits, _ = model(as_tensor(obs, device), mask, preview)
             actions = logits.masked_fill(~mask, -torch.inf).argmax(dim=1).cpu().numpy()
             obs, _, _, _, info = env.step(actions)
             for ep in info['episodes']:
@@ -197,7 +259,8 @@ def make_env(cfg, n):
 
 
 def model_from_config(cfg):
-    return build_model(cfg.model, cfg.d_model, cfg.layers, cfg.heads, cfg.content_prior)
+    return build_model(cfg.model, cfg.d_model, cfg.layers, cfg.heads, cfg.content_prior,
+                       getattr(cfg, 'action_preview', False))
 
 
 def checkpoint(path, model, optimizer, cfg, step, update, rng, device, recent, episodes_total):
@@ -257,13 +320,19 @@ def parse_args(argv=None):
     p.add_argument('--layers', type=int, default=2)
     p.add_argument('--heads', type=int, default=4)
     p.add_argument('--content-prior', action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument('--action-preview', action=argparse.BooleanOptionalAction, default=False,
+                   help='Add public immediate-action previews to the entity policy')
     p.add_argument('--lr', type=float, default=3e-4)
     p.add_argument('--gamma', type=float, default=0.99)
     p.add_argument('--gae-lambda', type=float, default=0.95)
+    p.add_argument('--dual-gae', action=argparse.BooleanOptionalAction, default=False,
+                   help='Assign combat and non-combat credit on separate timescales')
+    p.add_argument('--macro-gae-lambda', type=float, default=0.95, help='GAE lambda per non-combat decision')
     p.add_argument('--clip', type=float, default=0.2)
     p.add_argument('--epochs', type=int, default=4)
     p.add_argument('--minibatch', type=int, default=256)
     p.add_argument('--entropy-coef', type=float, default=0.01)
+    p.add_argument('--macro-entropy-coef', type=float, default=0.05, help='Non-combat entropy weight with --dual-gae')
     p.add_argument('--value-coef', type=float, default=0.5)
     p.add_argument('--max-grad-norm', type=float, default=0.5)
     p.add_argument('--log-every', type=int, default=10)
@@ -279,7 +348,8 @@ def parse_args(argv=None):
             state = read_checkpoint(path)
         except (OSError, ValueError) as exc:
             p.error(f'{path}: {exc}')
-        saved = state['config']
+        new_defaults = ('action_preview', 'dual_gae', 'macro_gae_lambda', 'macro_entropy_coef')
+        saved = {**{key: p.get_default(key) for key in new_defaults}, **state['config']}
         local = {'out', 'resume', 'init_from'}
         if cfg.init_from:
             local.add('total_steps')
@@ -301,10 +371,13 @@ def parse_args(argv=None):
             p.error(f'--{name.replace("_", "-")} must be positive')
     if cfg.model == 'entity' and cfg.d_model % cfg.heads:
         p.error('--d-model must be divisible by --heads')
-    if not (0 <= cfg.gamma <= 1 and 0 <= cfg.gae_lambda <= 1 and 0 < cfg.clip < 1):
-        p.error('gamma and gae-lambda must be in [0, 1], and clip in (0, 1)')
+    if cfg.action_preview and cfg.model != 'entity':
+        p.error('--action-preview requires --model entity')
+    if not (all(0 <= x <= 1 for x in (cfg.gamma, cfg.gae_lambda, cfg.macro_gae_lambda)) and 0 < cfg.clip < 1):
+        p.error('gamma and both GAE lambdas must be in [0, 1], and clip in (0, 1)')
     for name, minimum, inclusive in (('lr', 0, False), ('max_grad_norm', 0, False),
-                                     ('entropy_coef', 0, True), ('value_coef', 0, True)):
+                                     ('entropy_coef', 0, True), ('macro_entropy_coef', 0, True),
+                                     ('value_coef', 0, True)):
         value = getattr(cfg, name)
         if not np.isfinite(value) or value < minimum or (not inclusive and value == minimum):
             p.error(f'Invalid --{name.replace("_", "-")}')
@@ -355,7 +428,15 @@ def main(argv=None):
     rng = np.random.default_rng(cfg.seed)
     model = model_from_config(cfg).to(device)
     if state is not None:
-        model.load_state_dict(state['model'])
+        weights = state['model']
+        if cfg.init_from and cfg.action_preview != state['config'].get('action_preview', False):
+            weights = weights.copy()
+            key = 'preview_projection.weight'
+            if cfg.action_preview:
+                weights[key] = model.preview_projection.weight.detach()
+            else:
+                weights.pop(key)
+        model.load_state_dict(weights)
     optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr, eps=1e-5)
     recent = deque(maxlen=100)
     step = 0
@@ -389,7 +470,7 @@ def main(argv=None):
     env = make_env(cfg, cfg.num_envs)
     obs, info = env.reset(seed=env_seed)
     mask = info['mask']
-    batch = Rollout(cfg.rollout_steps, cfg.num_envs)
+    batch = Rollout(cfg.rollout_steps, cfg.num_envs, cfg.action_preview)
     print(f'{cfg.model} on {device}, {sum(p.numel() for p in model.parameters()):,} parameters', flush=True)
     tb = out / 'tensorboard'
     with (out / 'metrics.jsonl').open('w', encoding='utf-8') as log, SummaryWriter(str(tb), flush_secs=10) as writer:

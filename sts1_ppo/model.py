@@ -13,6 +13,9 @@ from sts_rl import native as N
 LAYOUT = N.OBS_LAYOUT
 CHOICE = dict(zip(N.CHOICE_KINDS, range(len(N.CHOICE_KINDS))))
 SCREEN = dict(zip(N.SCREEN_NAMES, range(len(N.SCREEN_NAMES))))
+BATTLE_COL = LAYOUT['global'][0] + 7
+SCREEN_COL = LAYOUT['global'][0] + 6
+ACTION_PREVIEW_W = 5
 
 
 def env_signature():
@@ -73,7 +76,7 @@ class FlatPolicy(nn.Module):
         clean = torch.cat((obs[:, :30], obs[:, 31:start], map_numbers, obs[:, start + rows * width:]), dim=1)
         return self.encoder(scaled(clean))
 
-    def forward(self, obs, mask):
+    def forward(self, obs, mask, previews=None):
         x = self.encode(obs)
         return self.actor(x), self.critic(x).squeeze(-1)
 
@@ -84,9 +87,12 @@ class FlatPolicy(nn.Module):
 class EntityPolicy(nn.Module):
     """Shared attention encoder, two candidate heads and two scalar value heads."""
 
-    def __init__(self, d=128, layers=2, heads=4, content_prior=True):
+    def __init__(self, d=128, layers=2, heads=4, content_prior=True, action_preview=False):
         super().__init__()
         env_signature()
+        if action_preview and (getattr(N, 'ACTION_PREVIEW_VERSION', None) != 1
+                               or getattr(N, 'ACTION_PREVIEW_W', None) != ACTION_PREVIEW_W):
+            raise RuntimeError('--action-preview requires rebuilding the updated slaythespire_env')
         self.card_id = nn.Embedding(len(N.CARD_NAMES) + 1, d, padding_idx=0)
         self.upgrade = nn.Embedding(2, d)
         self.monster_id = nn.Embedding(len(N.MONSTER_NAMES) + 1, d, padding_idx=0)
@@ -131,6 +137,10 @@ class EntityPolicy(nn.Module):
             self._add_content('card', N.CARD_FACTS)
             self._add_content('potion', N.POTION_FACTS)
             self._add_content('relic', N.RELIC_FACTS)
+        self.preview_projection = None
+        if action_preview:
+            self.preview_projection = nn.Linear(ACTION_PREVIEW_W, d, bias=False)
+            nn.init.zeros_(self.preview_projection.weight)
 
     def _add_content(self, name, facts):
         facts = torch.from_numpy(np.array(facts, dtype=np.float32, copy=True))
@@ -268,22 +278,25 @@ class EntityPolicy(nn.Module):
                             none.expand(-1, pots.size(1) + choices.size(1) + 2, -1)), dim=1)
         return source, target
 
-    def forward(self, obs, mask):
+    def forward(self, obs, mask, previews=None):
         state, battle, entities = self.encode(obs)
         source, target = self.candidate_references(state, battle, entities)
         sizes = (N.ACT_POTION, N.ACT_DISCARD - N.ACT_POTION, N.ACT_END_TURN - N.ACT_DISCARD,
                  1, N.N_CHOICES, 1)
         kind = torch.cat([self.action_kind.weight[i:i + 1].expand(n, -1) for i, n in enumerate(sizes)])
         row, action = mask.nonzero(as_tuple=True)
-        x = torch.cat((source[row, action], target[row, action], kind[action], state[row]), dim=-1)
+        action_features = kind[action]
+        if self.preview_projection is not None:
+            action_features = action_features + self.preview_projection(scaled(previews[row, action]))
+        x = torch.cat((source[row, action], target[row, action], action_features, state[row]), dim=-1)
         score = torch.where(battle[row], self.combat_actor(x).squeeze(-1), self.macro_actor(x).squeeze(-1))
         logits = state.new_zeros(mask.shape).index_put((row, action), score)
         return logits, self.value_heads(state, battle)
 
 
-def build_model(model, d, layers, heads, content_prior):
+def build_model(model, d, layers, heads, content_prior, action_preview=False):
     if model == 'mlp':
         return FlatPolicy(hidden=2 * d)
     if model == 'entity':
-        return EntityPolicy(d=d, layers=layers, heads=heads, content_prior=content_prior)
+        return EntityPolicy(d=d, layers=layers, heads=heads, content_prior=content_prior, action_preview=action_preview)
     raise ValueError(f'Unknown model {model!r}')
