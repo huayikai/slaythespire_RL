@@ -1,0 +1,289 @@
+"""Entity encoding and action scoring over the public STS1 observation."""
+
+import hashlib
+import json
+
+import numpy as np
+import torch
+from torch import nn
+
+from sts_rl import native as N
+
+
+LAYOUT = N.OBS_LAYOUT
+CHOICE = dict(zip(N.CHOICE_KINDS, range(len(N.CHOICE_KINDS))))
+SCREEN = dict(zip(N.SCREEN_NAMES, range(len(N.SCREEN_NAMES))))
+
+
+def env_signature():
+    if N.OBS_VERSION != 3 or N.N_ACTIONS != 146:
+        raise RuntimeError("Expected slaythespire_env OBS_VERSION=3 and N_ACTIONS=146")
+    vocab = [N.CARD_IDS, N.MONSTER_NAMES, N.POTION_NAMES, N.RELIC_NAMES, N.ROOM_NAMES,
+             N.EVENT_NAMES, N.ENCOUNTER_NAMES, N.INTENT_NAMES, N.SCREEN_NAMES, N.CHOICE_KINDS,
+             N.PLAYER_STATUS_NAMES, N.MONSTER_STATUS_NAMES, N.CHARACTERS, N.STANCE_NAMES, N.ORB_NAMES]
+    schema = [N.OBS_VERSION, N.N_ACTIONS, LAYOUT, vocab]
+    return hashlib.sha256(json.dumps(schema, sort_keys=True).encode()).hexdigest()
+
+
+def block(obs, name):
+    start, rows, width = LAYOUT[name]
+    return obs[:, start:start + rows * width].reshape(-1, rows, width)
+
+
+def public_map(obs):
+    nodes = block(obs, 'map').reshape(-1, 15, 7, 2).long()
+    rooms = nodes[..., 0]
+    # Regular rows use three local edge bits. Row 14 points to the boss,
+    # whose fixed center column can produce an out-of-range shift in Env::observe.
+    regular = nodes[:, :14, :, 1].bitwise_and(7)
+    boss_edge = torch.where(rooms[:, 14:15] > 0, 8, 0)
+    return rooms, torch.cat((regular, boss_edge), dim=1)
+
+
+def scaled(x):
+    return x.sign() * torch.log1p(x.abs()) / 4
+
+
+def mlp(ins, hidden, out):
+    return nn.Sequential(nn.Linear(ins, hidden), nn.GELU(), nn.Linear(hidden, out))
+
+
+def masked_mean(x, valid):
+    return (x * valid.unsqueeze(-1)).sum(dim=1) / valid.sum(1, keepdim=True).clamp_min(1)
+
+
+def distribution(logits, mask):
+    # Call only on actionable observations. Value-only calls can use terminal frames.
+    return torch.distributions.Categorical(logits=logits.masked_fill(~mask.bool(), -torch.inf))
+
+
+class FlatPolicy(nn.Module):
+    def __init__(self, hidden=256):
+        super().__init__()
+        env_signature()
+        self.encoder = mlp(N.OBS_SIZE - 1, hidden, hidden)
+        self.actor = nn.Linear(hidden, N.N_ACTIONS)
+        self.critic = nn.Linear(hidden, 1)
+
+    def encode(self, obs):
+        # Column 30 is unnecessary and can contain a debug-only RNG counter.
+        start, rows, width = LAYOUT['map']
+        rooms, edges = public_map(obs)
+        map_numbers = torch.stack((rooms, edges), dim=-1).flatten(1)
+        clean = torch.cat((obs[:, :30], obs[:, 31:start], map_numbers, obs[:, start + rows * width:]), dim=1)
+        return self.encoder(scaled(clean))
+
+    def forward(self, obs, mask):
+        x = self.encode(obs)
+        return self.actor(x), self.critic(x).squeeze(-1)
+
+    def value(self, obs):
+        return self.critic(self.encode(obs)).squeeze(-1)
+
+
+class EntityPolicy(nn.Module):
+    """Shared attention encoder, two candidate heads and two scalar value heads."""
+
+    def __init__(self, d=128, layers=2, heads=4, content_prior=True):
+        super().__init__()
+        env_signature()
+        self.card_id = nn.Embedding(len(N.CARD_NAMES) + 1, d, padding_idx=0)
+        self.upgrade = nn.Embedding(2, d)
+        self.monster_id = nn.Embedding(len(N.MONSTER_NAMES) + 1, d, padding_idx=0)
+        self.intent = nn.Embedding(len(N.INTENT_NAMES) + 1, d, padding_idx=0)
+        self.potion_id = nn.Embedding(len(N.POTION_NAMES) + 1, d, padding_idx=0)
+        self.relic_id = nn.Embedding(len(N.RELIC_NAMES) + 1, d, padding_idx=0)
+        self.event_id = nn.Embedding(len(N.EVENT_NAMES) + 1, d, padding_idx=0)
+        self.boss_id = nn.Embedding(len(N.ENCOUNTER_NAMES) + 1, d, padding_idx=0)
+        self.room_id = nn.Embedding(len(N.ROOM_NAMES) + 1, d, padding_idx=0)
+        self.character = nn.Embedding(len(N.CHARACTERS) + 1, d, padding_idx=0)
+        self.screen = nn.Embedding(len(N.SCREEN_NAMES), d)
+        self.stance = nn.Embedding(len(N.STANCE_NAMES), d)
+        self.orb_id = nn.Embedding(len(N.ORB_NAMES) + 1, d, padding_idx=0)
+        self.orb_numbers = nn.Linear(3, d)
+        self.choice_kind = nn.Embedding(len(CHOICE), d, padding_idx=0)
+        self.action_kind = nn.Embedding(6, d)
+        self.type_embedding = nn.Parameter(torch.zeros(13, d))
+        self.global_numbers = nn.Linear(20, d)
+        self.player_numbers = nn.Linear(LAYOUT['player'][2] + 2 + LAYOUT['class'][2] - N.CLASS_DEFECT, d)
+        self.monster_numbers = nn.Linear(LAYOUT['monsters'][2] - 2, d)
+        self.hand_numbers = nn.Linear(5, d)
+        self.relic_counter = nn.Linear(1, d)
+        self.choice_numbers = nn.Linear(7, d)
+        self.map_edges = nn.Embedding(9, d)
+        self.map_row = nn.Linear(7 * d + 1, d)
+        self.pool_item = mlp(d, d, d)
+        self.pool_count = nn.Linear(1, d, bias=False)
+        layer = nn.TransformerEncoderLayer(d, heads, d * 2, dropout=0, batch_first=True, norm_first=True)
+        self.encoder = nn.TransformerEncoder(layer, layers, norm=nn.LayerNorm(d), enable_nested_tensor=False)
+        self.combat_actor = mlp(4 * d, 2 * d, 1)
+        self.macro_actor = mlp(4 * d, 2 * d, 1)
+        self.combat_value = mlp(d, d, 1)
+        self.macro_value = mlp(d, d, 1)
+        self.no_reference = nn.Parameter(torch.zeros(d))
+        self.content_prior = content_prior
+        # Same enum-based target rule as Env::isValid / potionRequiresTarget.
+        target_names = {'Fear Potion', 'Fire Potion', 'Poison Potion', 'Weak Potion'}
+        if not target_names.issubset(N.POTION_NAMES):
+            raise RuntimeError('Unexpected STS1 potion table')
+        self.register_buffer('potion_targeted', torch.tensor([False] + [name in target_names for name in N.POTION_NAMES]))
+        if content_prior:
+            self._add_content('card', N.CARD_FACTS)
+            self._add_content('potion', N.POTION_FACTS)
+            self._add_content('relic', N.RELIC_FACTS)
+
+    def _add_content(self, name, facts):
+        facts = torch.from_numpy(np.array(facts, dtype=np.float32, copy=True))
+        padding = torch.zeros_like(facts[..., :1, :])
+        self.register_buffer(f'{name}_facts', scaled(torch.cat((padding, facts), dim=-2)))
+        proj = nn.Linear(facts.shape[-1], self.card_id.embedding_dim, bias=False)
+        nn.init.zeros_(proj.weight)
+        setattr(self, f'{name}_prior', proj)
+
+    def cards(self, ids, up):
+        x = self.card_id(ids) + self.upgrade(up)
+        if self.content_prior:
+            x = x + self.card_prior(self.card_facts[up, ids])
+        return x
+
+    def potions(self, ids):
+        x = self.potion_id(ids)
+        return x + self.potion_prior(self.potion_facts[ids]) if self.content_prior else x
+
+    def relics(self, ids):
+        x = self.relic_id(ids)
+        return x + self.relic_prior(self.relic_facts[ids]) if self.content_prior else x
+
+    def pool(self, x, valid, kind):
+        x = masked_mean(x + self.pool_item(x), valid)
+        count = valid.sum(1, keepdim=True).float().log1p()
+        return x + self.pool_count(count) + self.type_embedding[kind]
+
+    def choice_encoding(self, q, screen, battle, g, nodes, pos):
+        kinds = q[..., 0].long()
+        card = kinds == CHOICE['CARD']
+        matching = kinds == CHOICE['MATCH_CARD']
+        relic = kinds == CHOICE['RELIC']
+        potion = kinds == CHOICE['POTION']
+        map_pick = kinds == CHOICE['MAP_NODE']
+        ids = q[..., 1].long()
+        row = (g[:, 11].long() + 1).clamp(0, 14)
+        col = torch.where(map_pick, ids, 0).clamp(0, 6)
+        map_vec = nodes.flatten(1, 2).gather(1, (row[:, None] * 7 + col).unsqueeze(-1).expand(-1, -1, nodes.size(-1)))
+        map_vec = map_vec * (map_pick & (g[:, 11:12] < 14)).unsqueeze(-1)
+        content = self.cards(torch.where(card | matching, ids, 0).clamp_min(0), (card & (q[..., 2] > 0)).long())
+        content = content * (card | matching).unsqueeze(-1)
+        content = content + self.relics(torch.where(relic, ids, 0)) + self.potions(torch.where(potion, ids, 0))
+        content = content + self.room_id(torch.where(map_pick, q[..., 2].long(), 0)) + map_vec
+        # Choice columns vary by screen: e.g. price in shop, picked flag in a combat grid.
+        amount = torch.where(card | matching | relic | potion, 0.0, q[..., 1])
+        detail = torch.where(map_pick, 0.0, q[..., 2])
+        price = torch.where((screen == SCREEN['SHOP'])[:, None], q[..., 3], 0.0)
+        other = q[..., 3] - price
+        ordered = battle[:, None] | (screen == SCREEN['CARD_SELECT'])[:, None] | matching | (kinds == 0)
+        nums = torch.stack((amount, detail, price, other, q[..., 4], q[..., 5], pos * ordered), dim=-1)
+        valid = (kinds != 0) | (q[..., 5] > 0)
+        return self.choice_kind(kinds) + content + self.choice_numbers(scaled(nums)), valid
+
+    def encode(self, obs):
+        g = block(obs, 'global')[:, 0]
+        cls = block(obs, 'class')[:, 0]
+        battle = g[:, 7].bool()
+        screen = g[:, 6].long()
+        screen_emb = self.screen(screen)
+        glob = torch.cat((g[:, :6], g[:, 10:15], g[:, 16:17], g[:, 22:30]), dim=1)
+        glob = self.global_numbers(scaled(glob)) + screen_emb + self.character(cls[:, 0].long())
+        glob = glob + self.event_id(g[:, 9].long()) + self.boss_id(g[:, 15].long()) + self.room_id(g[:, 8].long())
+        player = block(obs, 'player')[:, 0]
+        cls_tail = cls[:, N.CLASS_RETAIN + LAYOUT['hand'][1]:]
+        extra = torch.cat((cls[:, 2:3], cls_tail[:, :1], cls[:, N.CLASS_DEFECT:]), dim=1)
+        player = self.player_numbers(scaled(torch.cat((player, extra), dim=1))) + self.stance(cls[:, 1].long())
+        # Nightmare contains card IDs; embed them separately from numeric fields.
+        nightmares = cls_tail[:, 1:13].reshape(-1, 4, 3)
+        player = player + masked_mean(self.cards(nightmares[..., 0].long(), nightmares[..., 1].long())
+                                      * scaled(nightmares[..., 2:3]), nightmares[..., 0] > 0)
+        monsters = block(obs, 'monsters')
+        monster_ids = monsters[..., 0].long()
+        enemy = self.monster_id(monster_ids) + self.intent(monsters[..., 7].long())
+        enemy = enemy + self.monster_numbers(scaled(torch.cat((monsters[..., 1:7], monsters[..., 8:]), dim=-1)))
+        hand = block(obs, 'hand')
+        hand_ids = hand[..., 0].long()
+        retain = cls[:, N.CLASS_RETAIN:N.CLASS_RETAIN + hand.size(1)]
+        hand_x = self.cards(hand_ids, hand[..., 1].long())
+        hand_x = hand_x + self.hand_numbers(scaled(torch.cat((hand[..., 2:], retain.unsqueeze(-1)), dim=-1)))
+        potion_ids = g[:, 17:22].long()
+        pots = self.potions(potion_ids)
+        orbs = cls[:, N.CLASS_ORBS:N.CLASS_ORBS + N.MAX_ORBS * N.ORB_W].reshape(-1, N.MAX_ORBS, N.ORB_W)
+        orb_pos = torch.arange(N.MAX_ORBS, device=obs.device).expand_as(orbs[..., 0])
+        orb_x = self.orb_id(orbs[..., 0].long()) + self.orb_numbers(scaled(torch.cat((orbs[..., 1:], orb_pos[..., None]), dim=-1)))
+        rooms, edges = public_map(obs)
+        map_valid = rooms > 0
+        nodes = self.room_id(rooms) + self.map_edges(edges)
+        nodes = nodes * map_valid.unsqueeze(-1)
+        row_pos = torch.arange(15, device=obs.device).expand(obs.size(0), 15).unsqueeze(-1) / 14
+        rows = self.map_row(torch.cat((nodes.flatten(2), row_pos), dim=-1))
+        q = block(obs, 'choices')
+        qpos = torch.arange(q.size(1), device=obs.device).expand_as(q[..., 0])
+        choices, choice_valid = self.choice_encoding(q, screen, battle, g, nodes, qpos)
+        piles = []
+        for i, name in enumerate(('draw', 'discard', 'exhaust', 'deck')):
+            pile = block(obs, name).long()
+            piles.append(self.pool(self.cards(pile[..., 0], pile[..., 1]), pile[..., 0] > 0, 7 + i))
+        relic = block(obs, 'relics')
+        relic_x = self.relics(relic[..., 0].long()) + self.relic_counter(scaled(relic[..., 1:2]))
+        piles.append(self.pool(relic_x, relic[..., 0] > 0, 11))
+        piles.append(self.pool(choices, choice_valid, 12))
+        core = (glob[:, None], player[:, None], enemy, hand_x, pots, orb_x, rows)
+        core = [x + self.type_embedding[i] for i, x in enumerate(core)]
+        valid = torch.cat((torch.ones_like(battle[:, None]), battle[:, None], monster_ids != 0,
+                           hand_ids != 0, potion_ids != 0, orb_pos < cls[:, 2:3],
+                           map_valid.any(dim=2) & (screen == SCREEN['MAP'])[:, None],
+                           torch.ones_like(g[:, :len(piles)], dtype=torch.bool)), dim=1)
+        tokens = torch.cat((*core, torch.stack(piles, dim=1)), dim=1)
+        ctx = self.encoder(tokens, src_key_padding_mask=~valid)
+        state = masked_mean(ctx, valid) + screen_emb
+        offset = [x.size(1) for x in core]
+        _, _, enemy_ctx, hand_ctx, pot_ctx, _, _, _ = ctx.split(offset + [len(piles)], dim=1)
+        return state, battle, (enemy_ctx, hand_ctx, pot_ctx, choices, hand[..., 4].bool(), potion_ids)
+
+    def value_heads(self, state, battle):
+        return torch.where(battle, self.combat_value(state).squeeze(-1), self.macro_value(state).squeeze(-1))
+
+    def value(self, obs):
+        state, battle, _ = self.encode(obs)
+        return self.value_heads(state, battle)
+
+    def candidate_references(self, state, battle, entities):
+        enemy, hand, pots, choices, hand_targets, pot_ids = entities
+        # Candidate ordering is the native action ordering. The second reference is the target.
+        targets = enemy.size(1)
+        none = self.no_reference.expand_as(state)[:, None]
+        all_targets = enemy[:, None].expand(-1, hand.size(1), -1, -1)
+        card_targets = torch.where(hand_targets[:, :, None, None], all_targets, none[:, :, None])
+        targeted_potion = self.potion_targeted[pot_ids] & battle[:, None]
+        pot_targets = torch.where(targeted_potion[:, :, None, None], enemy[:, None], none[:, :, None])
+        source = torch.cat((hand.repeat_interleave(targets, dim=1), pots.repeat_interleave(targets, dim=1),
+                            pots, none, choices, none), dim=1)
+        target = torch.cat((card_targets.flatten(1, 2), pot_targets.flatten(1, 2),
+                            none.expand(-1, pots.size(1) + choices.size(1) + 2, -1)), dim=1)
+        return source, target
+
+    def forward(self, obs, mask):
+        state, battle, entities = self.encode(obs)
+        source, target = self.candidate_references(state, battle, entities)
+        sizes = (N.ACT_POTION, N.ACT_DISCARD - N.ACT_POTION, N.ACT_END_TURN - N.ACT_DISCARD,
+                 1, N.N_CHOICES, 1)
+        kind = torch.cat([self.action_kind.weight[i:i + 1].expand(n, -1) for i, n in enumerate(sizes)])
+        row, action = mask.nonzero(as_tuple=True)
+        x = torch.cat((source[row, action], target[row, action], kind[action], state[row]), dim=-1)
+        score = torch.where(battle[row], self.combat_actor(x).squeeze(-1), self.macro_actor(x).squeeze(-1))
+        logits = state.new_zeros(mask.shape).index_put((row, action), score)
+        return logits, self.value_heads(state, battle)
+
+
+def build_model(model, d, layers, heads, content_prior):
+    if model == 'mlp':
+        return FlatPolicy(hidden=2 * d)
+    if model == 'entity':
+        return EntityPolicy(d=d, layers=layers, heads=heads, content_prior=content_prior)
+    raise ValueError(f'Unknown model {model!r}')
