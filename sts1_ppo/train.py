@@ -11,7 +11,7 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from sts_rl import StsVecEnv, RewardConfig, native as N
+from sts_rl import StsVecEnv, RewardConfig, native as N, run_seed
 from .model import build_model, distribution, env_signature
 
 
@@ -200,17 +200,34 @@ def model_from_config(cfg):
     return build_model(cfg.model, cfg.d_model, cfg.layers, cfg.heads, cfg.content_prior)
 
 
-def checkpoint(path, model, cfg, step):
+def checkpoint(path, model, optimizer, cfg, step, update, rng, device, recent, episodes_total):
     pending = path.with_suffix('.tmp')
-    torch.save({'format': 1, 'env_signature': env_signature(), 'config': vars(cfg), 'step': step,
-                'model': model.state_dict()}, pending)
+    torch.save({
+        'format': 2,
+        'env_signature': env_signature(),
+        'config': vars(cfg),
+        'model': model.state_dict(),
+        'optimizer': optimizer.state_dict(),
+        'step': step,
+        'update': update,
+        'episodes_total': episodes_total,
+        'recent': list(recent),
+        'numpy_rng': rng.bit_generator.state,
+        'torch_rng': torch.get_rng_state(),
+        'cuda_rng': torch.cuda.get_rng_state(device) if device.type == 'cuda' else None,
+    }, pending)
     pending.replace(path)
 
 
-def load_checkpoint(path, device):
+def read_checkpoint(path):
     state = torch.load(path, map_location='cpu', weights_only=True)
-    if state['format'] != 1 or state['env_signature'] != env_signature():
+    if state['format'] not in (1, 2) or state['env_signature'] != env_signature():
         raise ValueError('Checkpoint format or native observation/action vocabulary differs')
+    return state
+
+
+def load_checkpoint(path, device):
+    state = read_checkpoint(path)
     cfg = argparse.Namespace(**state['config'])
     model = model_from_config(cfg)
     model.load_state_dict(state['model'])
@@ -219,7 +236,10 @@ def load_checkpoint(path, device):
 
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--out', required=True)
+    p.add_argument('--out', required=True, help='New output directory')
+    source = p.add_mutually_exclusive_group()
+    source.add_argument('--resume', help='Continue the same training stage from a checkpoint')
+    source.add_argument('--init-from', help='Start a new training stage with checkpoint model weights')
     p.add_argument('--model', choices=('entity', 'mlp'), default='entity')
     p.add_argument('--device', default='auto')
     p.add_argument('--seed', type=int, default=42)
@@ -232,7 +252,7 @@ def parse_args(argv=None):
     p.add_argument('--torch-threads', type=int, default=2)
     p.add_argument('--rollout-steps', type=int, default=128)
     p.add_argument('--max-episode-steps', type=int, default=3000)
-    p.add_argument('--total-steps', type=int, default=1_000_000)
+    p.add_argument('--total-steps', type=int, default=1_000_000, help='Cumulative target within the training stage')
     p.add_argument('--d-model', type=int, default=128)
     p.add_argument('--layers', type=int, default=2)
     p.add_argument('--heads', type=int, default=4)
@@ -252,6 +272,29 @@ def parse_args(argv=None):
     p.add_argument('--eval-episodes', type=int, default=32, help='0 disables evaluation')
     p.add_argument('--eval-seed', type=int, default=200001)
     cfg = p.parse_args(argv)
+    state = None
+    if cfg.resume or cfg.init_from:
+        path = cfg.resume or cfg.init_from
+        try:
+            state = read_checkpoint(path)
+        except (OSError, ValueError) as exc:
+            p.error(f'{path}: {exc}')
+        saved = state['config']
+        local = {'out', 'resume', 'init_from'}
+        if cfg.init_from:
+            local.add('total_steps')
+        inherited = (vars(cfg).keys() & saved.keys()) - local
+        p.set_defaults(**{key: saved[key] for key in inherited})
+        cfg = p.parse_args(argv)
+        locked = {'model', 'd_model', 'layers', 'heads', 'content_prior'}
+        if cfg.resume:
+            overridable = local | {'device', 'total_steps', 'env_threads', 'torch_threads',
+                                   'log_every', 'save_every', 'eval_every', 'eval_episodes', 'eval_seed'}
+            locked = vars(cfg).keys() - overridable
+            if cfg.total_steps <= state['step']:
+                p.error(f'--total-steps must exceed checkpoint step {state["step"]} when resuming')
+    else:
+        locked = set()
     for name in ('num_envs', 'env_threads', 'torch_threads', 'rollout_steps', 'max_episode_steps',
                  'total_steps', 'd_model', 'layers', 'heads', 'epochs', 'minibatch', 'log_every', 'save_every'):
         if getattr(cfg, name) < 1:
@@ -268,13 +311,19 @@ def parse_args(argv=None):
     if min(cfg.eval_episodes, cfg.eval_every) < 0 or (cfg.eval_episodes and cfg.seed == cfg.eval_seed):
         p.error('evaluation settings must be nonnegative and use a distinct seed')
     try:
-        overrides = json.loads(cfg.reward)
+        overrides = json.loads(cfg.reward) if isinstance(cfg.reward, str) else cfg.reward
         if not isinstance(overrides, dict) or any(type(v) not in (int, float) or not np.isfinite(v) for v in overrides.values()):
             raise ValueError('expected an object with finite numeric values')
         cfg.reward = RewardConfig(**overrides).to_dict()
     except (TypeError, ValueError) as exc:
         p.error(f'--reward: {exc}')
-    return cfg
+    if state is not None:
+        changed = sorted(key for key in locked if key in saved and getattr(cfg, key) != saved[key])
+        if changed:
+            flags = ', '.join('--' + key.replace('_', '-') for key in changed)
+            hint = '; use --init-from for a new training stage' if cfg.resume else ''
+            p.error(f'{flags} must match the checkpoint{hint}')
+    return cfg, state
 
 
 def resolve_device(name):
@@ -297,7 +346,7 @@ def resolve_device(name):
 
 
 def main(argv=None):
-    cfg = parse_args(argv)
+    cfg, state = parse_args(argv)
     from torch.utils.tensorboard import SummaryWriter
 
     device = resolve_device(cfg.device)
@@ -305,18 +354,42 @@ def main(argv=None):
     torch.manual_seed(cfg.seed)
     rng = np.random.default_rng(cfg.seed)
     model = model_from_config(cfg).to(device)
+    if state is not None:
+        model.load_state_dict(state['model'])
     optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr, eps=1e-5)
-    out = Path(cfg.out)
-    out.mkdir(parents=True, exist_ok=False)
-    (out / 'config.json').write_text(json.dumps(vars(cfg), indent=2), encoding='utf-8')
-    env = make_env(cfg, cfg.num_envs)
-    obs, info = env.reset(seed=cfg.seed)
-    mask = info['mask']
-    batch = Rollout(cfg.rollout_steps, cfg.num_envs)
     recent = deque(maxlen=100)
     step = 0
     update = 0
     episodes_total = 0
+    env_seed = cfg.seed
+    if cfg.resume:
+        step = state['step']
+        # A new seed stream prevents restarting at the original run's first maps.
+        env_seed = run_seed(cfg.seed, step)
+        if state['format'] == 1:
+            update = step // (cfg.num_envs * cfg.rollout_steps)
+            torch.manual_seed(env_seed)
+            rng = np.random.default_rng(env_seed)
+            print('Legacy checkpoint: restarting optimizer, RNG streams and episode statistics.',
+                  file=sys.stderr, flush=True)
+        else:
+            optimizer.load_state_dict(state['optimizer'])
+            update = state['update']
+            episodes_total = state['episodes_total']
+            recent.extend(state['recent'])
+            rng.bit_generator.state = state['numpy_rng']
+            torch.set_rng_state(state['torch_rng'])
+            if device.type == 'cuda' and state['cuda_rng'] is not None:
+                torch.cuda.set_rng_state(state['cuda_rng'], device)
+        print(f'Resuming from step {step}, update {update} with fresh game episodes.', flush=True)
+    del state
+    out = Path(cfg.out)
+    out.mkdir(parents=True, exist_ok=False)
+    (out / 'config.json').write_text(json.dumps(vars(cfg), indent=2), encoding='utf-8')
+    env = make_env(cfg, cfg.num_envs)
+    obs, info = env.reset(seed=env_seed)
+    mask = info['mask']
+    batch = Rollout(cfg.rollout_steps, cfg.num_envs)
     print(f'{cfg.model} on {device}, {sum(p.numel() for p in model.parameters()):,} parameters', flush=True)
     tb = out / 'tensorboard'
     with (out / 'metrics.jsonl').open('w', encoding='utf-8') as log, SummaryWriter(str(tb), flush_secs=10) as writer:
@@ -328,7 +401,10 @@ def main(argv=None):
             update += 1
             step += batch.actions.size
             episodes_total += len(episodes)
-            recent.extend(episodes)
+            for ep in episodes:
+                summary = {key: ep[key] for key in ('act', 'floor', 'won', 'final_act', 'truncated', 'return', 'length')}
+                summary['path'] = [room for room in ep['path'] if room['room'] == 'BOSS']
+                recent.append(summary)
             final = step >= cfg.total_steps
             elapsed = perf_counter() - start
             speed = {'steps_per_second': batch.actions.size / elapsed,
@@ -338,7 +414,8 @@ def main(argv=None):
             train_stats['episodes_total'] = episodes_total
             row = {'step': step, 'update': update, **speed, 'train': train_stats, **stats}
             if final or update % cfg.save_every == 0:
-                checkpoint(out / 'latest.pt', model, cfg, step)
+                checkpoint(out / 'latest.pt', model, optimizer, cfg, step, update,
+                           rng, device, recent, episodes_total)
             if cfg.eval_episodes and (final or (cfg.eval_every and update % cfg.eval_every == 0)):
                 row['eval'] = evaluate(model, cfg, cfg.eval_episodes, cfg.eval_seed, device)
             line = json.dumps(row, allow_nan=False)
