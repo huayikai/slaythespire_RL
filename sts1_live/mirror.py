@@ -268,15 +268,22 @@ class Mirror:
     def _manual_result_matches(self, command, raw, snapshot, old_core):
         if self.cm.project(raw) != self.cm.project(snapshot) or not self.map_position_matches(raw):
             return False
+        keys = (raw.get('recorder') or {}).get('keys') or {}
+        # The projected deck and HP can also match a choice that took a key, such as Recall.
+        for name, held in zip(('ruby', 'emerald', 'sapphire'), self.cm.st['keys']):
+            if name in keys and keys[name] != held:
+                return False
         prior = self.raw['game_state']
         current = raw['game_state']
         screen = current.get('screen_type')
+        if screen == 'REST' and self.cm.st['screen'] == CARD_SELECT:
+            return False  # Smith opens the card grid, even when HP and deck are unchanged.
         if screen == 'EVENT' and self.cm.st['screen'] == CARD_SELECT:
             options = choice_list(raw)
             # An event's final Leave dialog and an open card selection can have the same deck and HP.
             if len(options) == 1 and options[0].strip().casefold() in ('leave', '离开'):
                 return False
-        if (prior.get('screen_type') == 'EVENT' and screen == 'GRID'
+        if (prior.get('screen_type') in ('EVENT', 'REST') and screen == 'GRID'
                 and self.cm.st['screen'] != CARD_SELECT
                 and not (self.cm.st['in_battle'] or self.cm.pandora_hide)):
             return False
