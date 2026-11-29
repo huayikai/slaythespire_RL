@@ -3,7 +3,8 @@
 import numpy as np
 import torch
 
-from sts_rl import StsVecEnv, native as N
+from sts_rl import RewardConfig, StsVecEnv, native as N
+from sts_rl.rewards import G_POTIONS, ROOM_BOSS, ROOM_ELITE, SMOKE_BOMB
 from sts_rl.vec import random_actions
 from .model import LAYOUT, EntityPolicy, distribution, public_map
 from .train import Rollout, compute_dual_gae, compute_gae, summarize
@@ -122,6 +123,44 @@ def check_action_previews(model):
     raise AssertionError(f'Missing preview cases: {checked}')
 
 
+def check_progress_reward():
+    before = np.zeros((8, N.OBS_SIZE), dtype=np.float32)
+    before[:, :9] = [60, 80, 75, 8, 1, 0, 0, 0, 0]
+    before[2:5, 7:9] = [1, ROOM_ELITE]
+    before[2:5, 4] = 2
+    before[3, G_POTIONS.start] = SMOKE_BOMB
+    before[4:8, 7:9] = [1, ROOM_BOSS]
+    before[4:7, 4] = 3
+    before[5, 5] = 20
+    before[7, 4] = 4
+    after = before.copy()
+    after[0, 2] += 20
+    after[1, 2] -= 60
+    after[1, 3] += 1
+    after[2:, 7] = 0
+    after[4, 0] = 0
+    after[5, 3] += 1
+    after[5, 7] = 1
+    after[6, 4] = 4
+    actions = np.full(8, N.ACT_END_TURN, dtype=int)
+    actions[3] = N.ACT_POTION
+    won = np.zeros(8, dtype=bool)
+    lost = won.copy()
+    lost[4] = True
+    won[7] = True
+    reward = RewardConfig(floor=0, gold_earned=0.0001, progress_score=0.002)
+    np.testing.assert_allclose(reward.compute(before, after, won, lost, actions),
+                               [0.002, 0.01, 0.04, 0, 0, 0.31, 1.30, 1.0])
+    damage = before[:4].copy()
+    damage[:, 0] += [-10, -15, -8, 5]
+    penalty = RewardConfig(floor=0, combat_hp_loss=0.002)
+    np.testing.assert_allclose(penalty.compute(before[:4], damage, won[:4], lost[:4]),
+                               [0, 0, -0.016, 0])
+    # Legacy configs continue to work with observations containing just the original columns.
+    np.testing.assert_allclose(RewardConfig().compute(before[:, :16], after[:, :16], won, lost),
+                               [0, 0.01, 0, 0, 0, 0.01, 1.0, 1.0])
+
+
 def check_episode_metrics():
     def episode(act, floor, won=False, final_act=True, truncated=False, boss_hp=None):
         path = [] if boss_hp is None else [{'room': 'BOSS', 'act': act, 'fought': True, 'hp_after': boss_hp}]
@@ -205,12 +244,13 @@ def main():
     check_gae()
     check_dual_gae()
     check_episode_metrics()
+    check_progress_reward()
     check_rollout(model)
     model.eval()
     if getattr(N, 'ACTION_PREVIEW_VERSION', None) == 1:
         check_action_previews(model)
     screens = check_public_and_rollouts(model)
-    print(f'PASS: candidate references, single and dual GAE, episode metrics, rollout log probabilities, A20 observations ({screens})')
+    print(f'PASS: candidate references, single and dual GAE, rewards, episode metrics, rollout log probabilities, A20 observations ({screens})')
 
 
 if __name__ == '__main__':

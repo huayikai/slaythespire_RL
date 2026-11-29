@@ -12,6 +12,7 @@ import torch
 from torch.nn import functional as F
 
 from sts_rl import StsVecEnv, RewardConfig, native as N, run_seed
+from sts_rl.rewards import combat_hp_lost
 from .model import ACTION_PREVIEW_W, BATTLE_COL, LAYOUT, SCREEN, SCREEN_COL, build_model, distribution, env_signature
 
 
@@ -233,25 +234,48 @@ def evaluate(model, cfg, episodes, seed, device):
     """Evaluate fixed episodes by tracking the first run per slot, regardless of length."""
     model.eval()
     result = []
+    gold_taken = gold_skipped = 0
+    combat_damage = 0
+    choice_offset, n_choices, choice_width = LAYOUT['choices']
+    choice_end = choice_offset + n_choices * choice_width
+    gold_kind = N.CHOICE_KINDS.index('GOLD')
+    skip_kind = N.CHOICE_KINDS.index('SKIP')
     for start in range(0, episodes, cfg.num_envs):
         n = min(cfg.num_envs, episodes - start)
         env = make_env(cfg, n)
         obs, info = env.reset(seed=seed + start)
         outcomes = [None] * n
+        active = np.ones(n, dtype=bool)
         pending = n
         while pending:
             mask = as_tensor(info['mask'], device).bool()
             preview = as_tensor(env.action_previews(), device) if getattr(cfg, 'action_preview', False) else None
             logits, _ = model(as_tensor(obs, device), mask, preview)
             actions = logits.masked_fill(~mask, -torch.inf).argmax(dim=1).cpu().numpy()
-            obs, _, _, _, info = env.step(actions)
+            kinds = obs[:, choice_offset:choice_end].reshape(n, n_choices, choice_width)[:, :, 0]
+            rewards = active & (obs[:, SCREEN_COL] == SCREEN['REWARDS'])
+            choosing = (actions >= N.ACT_CHOOSE) & (actions < N.ACT_CONFIRM)
+            chosen = kinds[np.arange(n), np.clip(actions - N.ACT_CHOOSE, 0, n_choices - 1)]
+            gold_taken += int(np.count_nonzero(rewards & choosing & (chosen == gold_kind)))
+            leaving = rewards & choosing & (chosen == skip_kind)
+            gold_skipped += int(np.count_nonzero((kinds == gold_kind) & leaving[:, None]))
+            prior = obs[:, :BATTLE_COL + 1].copy()
+            obs, _, terminated, truncated, info = env.step(actions)
+            hp_after = np.where(terminated | truncated, info['final_obs'][:, 0], obs[:, 0])
+            combat_damage += float(combat_hp_lost(prior, hp_after)[active].sum())
             for ep in info['episodes']:
                 slot = ep['slot']
                 if outcomes[slot] is None:
                     outcomes[slot] = ep
+                    active[slot] = False
                     pending -= 1
         result.extend(outcomes)
-    return summarize(result)
+    stats = summarize(result)
+    stats['mean_combat_hp_loss'] = combat_damage / episodes
+    stats['reward_gold_claims'] = gold_taken
+    stats['reward_gold_skips'] = gold_skipped
+    stats['reward_gold_claim_rate'] = gold_taken / (gold_taken + gold_skipped) if gold_taken + gold_skipped else None
+    return stats
 
 
 def make_env(cfg, n):
@@ -311,7 +335,10 @@ def parse_args(argv=None):
     p.add_argument('--character', choices=('ironclad', 'silent', 'defect', 'watcher'), default='ironclad')
     p.add_argument('--ascension', type=int, choices=range(21), default=0, metavar='0..20')
     p.add_argument('--final-act', action=argparse.BooleanOptionalAction, default=True)
-    p.add_argument('--reward', default='{}', help='JSON mapping of RewardConfig overrides')
+    reward = p.add_mutually_exclusive_group()
+    reward.add_argument('--reward', default='{}', help='JSON mapping of RewardConfig overrides')
+    reward.add_argument('--progress-reward', action='store_true',
+                        help='Shape progress, gold collection and combat HP loss while keeping victory milestones')
     p.add_argument('--num-envs', type=int, default=64)
     p.add_argument('--env-threads', type=int, default=4)
     p.add_argument('--torch-threads', type=int, default=2)
@@ -390,9 +417,15 @@ def parse_args(argv=None):
         if not isinstance(overrides, dict) or any(type(v) not in (int, float) or not np.isfinite(v) for v in overrides.values()):
             raise ValueError('expected an object with finite numeric values')
         cfg.reward = RewardConfig(**overrides).to_dict()
+        if cfg.progress_reward:
+            cfg.reward = RewardConfig(win=cfg.reward['win'], heart=cfg.reward['heart'], floor=0.0,
+                                      gold_earned=0.0001, progress_score=0.002, combat_hp_loss=0.002).to_dict()
     except (TypeError, ValueError) as exc:
         p.error(f'--reward: {exc}')
+    del cfg.progress_reward
     if state is not None:
+        if 'reward' in locked and 'reward' in saved:
+            saved['reward'] = RewardConfig(**saved['reward']).to_dict()
         changed = sorted(key for key in locked if key in saved and getattr(cfg, key) != saved[key])
         if changed:
             flags = ', '.join('--' + key.replace('_', '-') for key in changed)
