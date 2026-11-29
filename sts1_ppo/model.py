@@ -94,7 +94,8 @@ class FlatPolicy(nn.Module):
 class EntityPolicy(nn.Module):
     """Shared attention encoder, two candidate heads and two scalar value heads."""
 
-    def __init__(self, d=128, layers=2, heads=4, content_prior=True, action_preview=False):
+    def __init__(self, d=128, layers=2, heads=4, content_prior=True, action_preview=False,
+                 practice_mode_embedding=False):
         super().__init__()
         env_signature()
         if action_preview and (getattr(N, 'ACTION_PREVIEW_VERSION', None) != 1
@@ -149,6 +150,10 @@ class EntityPolicy(nn.Module):
         if action_preview:
             self.preview_projection = nn.Linear(ACTION_PREVIEW_W, d, bias=False)
             nn.init.zeros_(self.preview_projection.weight)
+        self.mode_embedding = None
+        if practice_mode_embedding:
+            # Keep full-run mode at zero and preserve the initial policy in both modes.
+            self.mode_embedding = nn.Embedding(2, d, padding_idx=0, _weight=torch.zeros(2, d))
 
     def _add_content(self, name, facts):
         facts = torch.from_numpy(np.array(facts, dtype=np.float32, copy=True))
@@ -203,7 +208,7 @@ class EntityPolicy(nn.Module):
         valid = (kinds != 0) | (q[..., 5] > 0)
         return self.choice_kind(kinds) + content + self.choice_numbers(scaled(nums)), valid
 
-    def encode(self, obs):
+    def encode(self, obs, practice=None):
         g = block(obs, 'global')[:, 0]
         cls = block(obs, 'class')[:, 0]
         battle = g[:, 7].bool()
@@ -212,6 +217,8 @@ class EntityPolicy(nn.Module):
         glob = torch.cat((g[:, :6], g[:, 10:15], g[:, 16:17], g[:, 22:30]), dim=1)
         glob = self.global_numbers(scaled(glob)) + screen_emb + self.character(cls[:, 0].long())
         glob = glob + self.event_id(g[:, 9].long()) + self.boss_id(g[:, 15].long()) + self.room_id(g[:, 8].long())
+        if self.mode_embedding is not None and practice is not None:
+            glob = glob + self.mode_embedding(practice.long())
         player = block(obs, 'player')[:, 0]
         cls_tail = cls[:, N.CLASS_RETAIN + LAYOUT['hand'][1]:]
         extra = torch.cat((cls[:, 2:3], cls_tail[:, :1], cls[:, N.CLASS_DEFECT:]), dim=1)
@@ -271,7 +278,7 @@ class EntityPolicy(nn.Module):
         return value
 
     def value(self, obs, practice=None):
-        state, battle, _ = self.encode(obs)
+        state, battle, _ = self.encode(obs, practice)
         return self.value_heads(state, battle, practice)
 
     def candidate_references(self, state, battle, entities):
@@ -290,7 +297,7 @@ class EntityPolicy(nn.Module):
         return source, target
 
     def forward(self, obs, mask, previews=None, practice=None):
-        state, battle, entities = self.encode(obs)
+        state, battle, entities = self.encode(obs, practice)
         source, target = self.candidate_references(state, battle, entities)
         sizes = (N.ACT_POTION, N.ACT_DISCARD - N.ACT_POTION, N.ACT_END_TURN - N.ACT_DISCARD,
                  1, N.N_CHOICES, 1)
@@ -305,9 +312,10 @@ class EntityPolicy(nn.Module):
         return logits, self.value_heads(state, battle, practice)
 
 
-def build_model(model, d, layers, heads, content_prior, action_preview=False):
+def build_model(model, d, layers, heads, content_prior, action_preview=False, practice_mode_embedding=False):
     if model == 'mlp':
         return FlatPolicy(hidden=2 * d)
     if model == 'entity':
-        return EntityPolicy(d=d, layers=layers, heads=heads, content_prior=content_prior, action_preview=action_preview)
+        return EntityPolicy(d=d, layers=layers, heads=heads, content_prior=content_prior,
+                            action_preview=action_preview, practice_mode_embedding=practice_mode_embedding)
     raise ValueError(f'Unknown model {model!r}')

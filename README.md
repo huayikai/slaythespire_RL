@@ -93,18 +93,27 @@ CUDA_VISIBLE_DEVICES=1 python -m sts1_ppo.train --device cuda \
 
 ## 战斗课程学习
 
-启用 `--combat-practice` 前，在当前训练用的 Python 环境中重编 `slaythespire_env`。可从已有权重开启一个新训练阶段。
+使用下面的课程配置前，更新两个仓库，并在训练使用的 Python 环境中重编 `slaythespire_env`。
 
 ```bash
 CUDA_VISIBLE_DEVICES=2 python -m sts1_ppo.train --device cuda \
-  --init-from runs/a0_entity_s42_resume/latest.pt --combat-practice \
-  --out runs/a0_entity_practice --total-steps 10000000 --eval-episodes 0
+  --out "runs/a0_entity_alpha_curriculum_s42_30m_$(date +%Y%m%d_%H%M%S)" \
+  --model entity --character ironclad --ascension 0 --seed 42 \
+  --action-preview --progress-reward --combat-practice --practice-mode-embedding \
+  --num-envs 64 --full-run-fraction 0.75 --practice-boss-fraction 0.20 \
+  --practice-act-weights 0.80 0.15 0.05 0 \
+  --practice-boss-damage-coef 0.5 --practice-hp-loss-coef 0 \
+  --dual-gae --gamma 1 --entropy-coef 0.01 --macro-entropy-coef 0.05 \
+  --rollout-steps 256 --minibatch 1024 --epochs 2 --lr 0.00011 --target-kl 0.02 \
+  --max-episode-steps 5000 --total-steps 30000000 \
+  --save-every 50 --eval-every 100 --eval-episodes 256 --eval-seed 200001
 ```
 
-- 一半并行槽位负责打完整对局。另一半在有存档可用时，从最近的真实战斗开场练习单场战斗。普通战、精英和 Boss 分池，精英、Boss 和较晚幕的局面有更高抽样权重。
-- 存档保留实际卡组、遗物、药水、血量、地图位置和敌人遭遇。每次练习独立重采样抽牌和后续战斗随机性。打完后按单场胜负与战损计算奖励。战损沿用当前奖励设置中的每点掉血惩罚，若该项为零，则按最大生命值归一化。
-- `practice/*` 记录池大小、练习决策占比、胜率、战损和精英与 Boss 的样本占比。整局胜率和过幕率继续由从开局打的对局统计。
-- 同一课程阶段可用 `--resume` 恢复训练及练习价值头。存档池在内存中维护，续训后由新的完整对局重新填充，尚无可用存档时槽位会从开局采样。
+- 48 个槽位打整局，16 个槽位打战斗练习。共享编码器读取练习模式嵌入，再计算动作分数和价值。
+- Boss 独立抽样。四个幕权重依次对应第一幕至第四幕。优先重打真实开战快照，指定幕的 Boss 池为空时，用该幕估算牌组和资源开战。有重复练习结果的 Boss 快照按平滑胜率加权，并保留均匀抽样。
+- 单场赢得 1 分、输扣 1 分。Boss 败局按打掉的敌方血量比例最多加回 0.5 分。上例的战损惩罚只用于整局奖励。
+- 双时间尺度 GAE 分别处理战斗和局外优势。局外优势将两次局外决策之间的奖励汇总，并采用独立的熵系数。
+- `practice/*` 记录池大小、练习步数占比、战损和按幕统计的 Boss 练习胜率。固定种子评估使用整局模式。
 
 ## TensorBoard
 

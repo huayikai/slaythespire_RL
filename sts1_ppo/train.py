@@ -4,6 +4,7 @@ import argparse
 from collections import deque
 from copy import deepcopy
 import json
+from math import ceil
 from pathlib import Path
 import sys
 from time import perf_counter
@@ -134,17 +135,17 @@ class Rollout:
 def optimize(model, optimizer, batch, last, cfg, device, rng):
     macro_lam = cfg.macro_gae_lambda if cfg.dual_gae else None
     advantage, returns = batch.targets(last, cfg.gamma, cfg.gae_lambda, macro_lam)
-    if batch.practice is not None:
-        advantage[batch.practice] = normalize_advantage(advantage[batch.practice])
-    full = np.ones_like(advantage, dtype=bool) if batch.practice is None else ~batch.practice
     if cfg.dual_gae:
         battle = batch.obs[..., BATTLE_COL].astype(bool)
-        for group in (full & battle, full & ~battle):
+        if batch.practice is not None:
+            battle |= batch.practice
+        for group in (battle, ~battle):
             advantage[group] = normalize_advantage(advantage[group])
     elif batch.practice is None:
         advantage = (advantage - advantage.mean()) / max(float(advantage.std()), 1e-8)
-    elif full.any():
-        advantage[full] = normalize_advantage(advantage[full])
+    else:
+        for group in (batch.practice, ~batch.practice):
+            advantage[group] = normalize_advantage(advantage[group])
     total = batch.actions.size
     previews = None if batch.previews is None else batch.previews.reshape(total, N.N_ACTIONS, ACTION_PREVIEW_W)
     practice = None if batch.practice is None else batch.practice.ravel()
@@ -153,7 +154,8 @@ def optimize(model, optimizer, batch, last, cfg, device, rng):
     sums = np.zeros(7, dtype=np.float64)
     samples = 0
     model.train()
-    for _ in range(cfg.epochs):
+    for epoch in range(cfg.epochs):
+        previous_kl, previous_samples = sums[4], samples
         order = rng.permutation(total)
         for start in range(0, total, cfg.minibatch):
             idx = order[start:start + cfg.minibatch]
@@ -184,8 +186,12 @@ def optimize(model, optimizer, batch, last, cfg, device, rng):
                 metrics = torch.stack((loss, policy_loss, value_loss, entropy, kl, clipfrac, grad_norm))
             sums += metrics.cpu().numpy() * len(idx)
             samples += len(idx)
+        epoch_kl = (sums[4] - previous_kl) / (samples - previous_samples)
+        if cfg.target_kl is not None and epoch_kl > 1.5 * cfg.target_kl:
+            break
     names = ('total_loss', 'policy_loss', 'value_loss', 'entropy', 'approx_kl', 'clip_fraction', 'grad_norm')
     stats = dict(zip(names, (sums / samples).tolist()))
+    stats['epochs_done'] = epoch + 1
     var = float(returns.var())
     stats['explained_variance'] = 1.0 - float((returns - batch.values).var()) / var if var > 1e-8 else None
     return stats
@@ -294,7 +300,17 @@ def evaluate(model, cfg, episodes, seed, device):
 
 
 def make_env(cfg, n, training=False):
-    practice = {'practice_slots': n // 2} if training and cfg.combat_practice else {}
+    practice = {}
+    if training and cfg.combat_practice:
+        full_slots = min(n - 1, max(1, ceil(n * cfg.full_run_fraction)))
+        practice['practice_slots'] = n - full_slots
+        if cfg.practice_boss_fraction is not None:
+            practice['practice_boss_fraction'] = cfg.practice_boss_fraction
+            practice['practice_act_weights'] = cfg.practice_act_weights
+        if cfg.practice_boss_damage_coef:
+            practice['practice_boss_damage_coef'] = cfg.practice_boss_damage_coef
+        if cfg.practice_hp_loss_coef is not None:
+            practice['practice_hp_loss_coef'] = cfg.practice_hp_loss_coef
     return StsVecEnv(n=n, ascension=cfg.ascension, threads=min(n, cfg.env_threads),
                      max_steps=cfg.max_episode_steps, reward=RewardConfig(**cfg.reward),
                      final_act=cfg.final_act, record=True, copy=False, characters=cfg.character, **practice)
@@ -302,7 +318,7 @@ def make_env(cfg, n, training=False):
 
 def model_from_config(cfg):
     return build_model(cfg.model, cfg.d_model, cfg.layers, cfg.heads, cfg.content_prior,
-                       getattr(cfg, 'action_preview', False))
+                       getattr(cfg, 'action_preview', False), getattr(cfg, 'practice_mode_embedding', False))
 
 
 def checkpoint(path, model, optimizer, cfg, step, update, rng, device, recent, episodes_total):
@@ -363,7 +379,19 @@ def parse_args(argv=None):
                         help='Shape progress, gold collection and combat HP loss while keeping victory milestones')
     p.add_argument('--num-envs', type=int, default=64)
     p.add_argument('--combat-practice', action=argparse.BooleanOptionalAction, default=False,
-                   help='Use half of the training slots to practice single fights from real run snapshots')
+                   help='Use some training slots to practice single fights from real run snapshots')
+    p.add_argument('--full-run-fraction', type=float, default=0.5,
+                   help='Fraction of environment slots reserved for full runs with combat practice enabled')
+    p.add_argument('--practice-mode-embedding', action=argparse.BooleanOptionalAction, default=False,
+                   help='Condition the shared entity network on full-run versus combat-practice mode')
+    p.add_argument('--practice-boss-fraction', type=float,
+                   help='Probability of selecting the Boss pool when both Boss and non-Boss pools exist')
+    p.add_argument('--practice-act-weights', type=float, nargs=4, default=[1.0] * 4,
+                   metavar='WEIGHT', help='Relative snapshot sampling weights for Acts 1–4')
+    p.add_argument('--practice-boss-damage-coef', type=float, default=0.0,
+                   help='Partial credit for enemy HP removed in lost Boss practice fights')
+    p.add_argument('--practice-hp-loss-coef', type=float,
+                   help='Override the per-HP penalty in practice fights; 0 disables it')
     p.add_argument('--env-threads', type=int, default=4)
     p.add_argument('--torch-threads', type=int, default=2)
     p.add_argument('--rollout-steps', type=int, default=128)
@@ -383,6 +411,8 @@ def parse_args(argv=None):
     p.add_argument('--macro-gae-lambda', type=float, default=0.95, help='GAE lambda per non-combat decision')
     p.add_argument('--clip', type=float, default=0.2)
     p.add_argument('--epochs', type=int, default=4)
+    p.add_argument('--target-kl', type=float,
+                   help='Stop PPO epochs after an epoch exceeds 1.5 times this approximate KL target')
     p.add_argument('--minibatch', type=int, default=256)
     p.add_argument('--entropy-coef', type=float, default=0.01)
     p.add_argument('--macro-entropy-coef', type=float, default=0.05, help='Non-combat entropy weight with --dual-gae')
@@ -401,7 +431,9 @@ def parse_args(argv=None):
             state = read_checkpoint(path)
         except (OSError, ValueError) as exc:
             p.error(f'{path}: {exc}')
-        new_defaults = ('action_preview', 'dual_gae', 'macro_gae_lambda', 'macro_entropy_coef', 'combat_practice')
+        new_defaults = ('action_preview', 'dual_gae', 'macro_gae_lambda', 'macro_entropy_coef', 'combat_practice',
+                        'full_run_fraction', 'practice_mode_embedding', 'practice_boss_fraction',
+                        'practice_act_weights', 'practice_boss_damage_coef', 'practice_hp_loss_coef', 'target_kl')
         saved = {**{key: p.get_default(key) for key in new_defaults}, **state['config']}
         local = {'out', 'resume', 'init_from'}
         if cfg.init_from:
@@ -428,6 +460,22 @@ def parse_args(argv=None):
         p.error('--action-preview requires --model entity')
     if cfg.combat_practice and cfg.num_envs < 2:
         p.error('--combat-practice requires at least two environments')
+    if cfg.practice_mode_embedding and cfg.model != 'entity':
+        p.error('--practice-mode-embedding requires --model entity')
+    if not 0 < cfg.full_run_fraction < 1:
+        p.error('--full-run-fraction must be between 0 and 1')
+    if cfg.practice_boss_fraction is not None and not 0 <= cfg.practice_boss_fraction <= 1:
+        p.error('--practice-boss-fraction must be in [0, 1]')
+    if not all(np.isfinite(w) and w >= 0 for w in cfg.practice_act_weights) or not any(cfg.practice_act_weights):
+        p.error('--practice-act-weights requires four finite nonnegative weights, at least one positive')
+    if cfg.practice_act_weights != [1.0] * 4 and cfg.practice_boss_fraction is None:
+        p.error('--practice-act-weights requires --practice-boss-fraction')
+    if not 0 <= cfg.practice_boss_damage_coef <= 1:
+        p.error('--practice-boss-damage-coef must be in [0, 1]')
+    if cfg.practice_hp_loss_coef is not None and (not np.isfinite(cfg.practice_hp_loss_coef) or cfg.practice_hp_loss_coef < 0):
+        p.error('--practice-hp-loss-coef must be finite and nonnegative')
+    if cfg.target_kl is not None and (not np.isfinite(cfg.target_kl) or cfg.target_kl <= 0):
+        p.error('--target-kl must be finite and positive')
     if not (all(0 <= x <= 1 for x in (cfg.gamma, cfg.gae_lambda, cfg.macro_gae_lambda)) and 0 < cfg.clip < 1):
         p.error('gamma and both GAE lambdas must be in [0, 1], and clip in (0, 1)')
     for name, minimum, inclusive in (('lr', 0, False), ('max_grad_norm', 0, False),
@@ -489,14 +537,16 @@ def main(argv=None):
     rng = np.random.default_rng(cfg.seed)
     model = model_from_config(cfg).to(device)
     if state is not None:
-        weights = state['model']
-        if cfg.init_from and cfg.action_preview != state['config'].get('action_preview', False):
-            weights = weights.copy()
-            key = 'preview_projection.weight'
-            if cfg.action_preview:
-                weights[key] = model.preview_projection.weight.detach()
-            else:
-                weights.pop(key)
+        weights = state['model'].copy()
+        if cfg.init_from:
+            for flag, module in (('action_preview', 'preview_projection'),
+                                 ('practice_mode_embedding', 'mode_embedding')):
+                if getattr(cfg, flag) != state['config'].get(flag, False):
+                    key = f'{module}.weight'
+                    if getattr(cfg, flag):
+                        weights[key] = getattr(model, module).weight.detach()
+                    else:
+                        weights.pop(key)
         model.load_state_dict(weights)
     if cfg.combat_practice:
         model.practice_critic = deepcopy(model.combat_value if cfg.model == 'entity' else model.critic)
@@ -537,6 +587,7 @@ def main(argv=None):
     mask = info['mask']
     batch = Rollout(cfg.rollout_steps, cfg.num_envs, cfg.action_preview, cfg.combat_practice)
     practice_recent = deque(maxlen=100)
+    practice_boss_results = [deque(maxlen=100) for _ in range(4)]
     print(f'{cfg.model} on {device}, {sum(p.numel() for p in model.parameters()):,} parameters', flush=True)
     tb = out / 'tensorboard'
     with (out / 'metrics.jsonl').open('w', encoding='utf-8') as log, SummaryWriter(str(tb), flush_secs=10) as writer:
@@ -550,6 +601,8 @@ def main(argv=None):
             for ep in episodes:
                 if ep.get('practice'):
                     practice_recent.append(ep)
+                    if ep['room'] == 'BOSS' and not ep['truncated']:
+                        practice_boss_results[ep['act'] - 1].append(ep['won'])
                     continue
                 episodes_total += 1
                 summary = {key: ep[key] for key in ('act', 'floor', 'won', 'final_act', 'truncated', 'return', 'length')}
@@ -575,6 +628,9 @@ def main(argv=None):
                     'boss_share': sum(e['room'] == 'BOSS' for e in practice_recent) / n if n else None,
                     'elite_share': sum(e['room'] == 'ELITE' for e in practice_recent) / n if n else None,
                 }
+                for act, results in enumerate(practice_boss_results, start=1):
+                    row['practice'][f'act{act}_boss_win_rate'] = sum(results) / len(results) if results else None
+                    row['practice'][f'act{act}_boss_episodes'] = len(results)
             if final or update % cfg.save_every == 0:
                 checkpoint(out / 'latest.pt', model, optimizer, cfg, step, update,
                            rng, device, recent, episodes_total)
