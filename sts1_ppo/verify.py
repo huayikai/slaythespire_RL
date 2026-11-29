@@ -143,6 +143,12 @@ def check_episode_metrics():
     assert stats['heart_win_rate'] == stats['final_clear_rate'] == 1 / 6
     assert stats['max_floor'] == 55 and stats['median_floor'] == 51.5
     assert summarize([episode(3, 52, won=True, final_act=False)])['final_clear_rate'] == 1.0
+    before_boss = episode(1, 10)
+    boss_lost = episode(1, 16, boss_hp=0)
+    boss_won = episode(1, 16, truncated=True, boss_hp=10)
+    assert summarize([before_boss])['act1_boss_win_rate'] is None
+    assert summarize([boss_lost])['act1_boss_win_rate'] == 0.0
+    assert summarize([before_boss, boss_lost, boss_won])['act1_boss_win_rate'] == 0.5
 
 
 def check_rollout(model):

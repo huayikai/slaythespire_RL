@@ -217,6 +217,8 @@ def summarize(episodes):
     for i, (reached, cleared_count) in enumerate(zip(boss_reached, cleared), start=1):
         stats[f'act{i}_boss_reach_rate'] = int(reached) / n
         stats[f'act{i}_clear_rate'] = int(cleared_count) / n
+    act1_boss_reached = int(boss_reached[0])
+    stats['act1_boss_win_rate'] = int(cleared[0]) / act1_boss_reached if act1_boss_reached else None
     return stats
 
 
