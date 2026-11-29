@@ -91,6 +91,21 @@ CUDA_VISIBLE_DEVICES=1 python -m sts1_ppo.train --device cuda \
 
 开启新奖励时用 `--init-from` 从已有权重开新阶段，后续用 `--resume` 继续并继承该阶段配置。评测会输出奖励页已领取、已跳过的金币条目数和领取率 `reward_gold_claim_rate`，以及每局平均战斗净掉血 `mean_combat_hp_loss`。
 
+## 战斗课程学习
+
+启用 `--combat-practice` 前，在当前训练用的 Python 环境中重编 `slaythespire_env`。可从已有权重开启一个新训练阶段。
+
+```bash
+CUDA_VISIBLE_DEVICES=2 python -m sts1_ppo.train --device cuda \
+  --init-from runs/a0_entity_s42_resume/latest.pt --combat-practice \
+  --out runs/a0_entity_practice --total-steps 10000000 --eval-episodes 0
+```
+
+- 一半并行槽位负责打完整对局。另一半在有存档可用时，从最近的真实战斗开场练习单场战斗。普通战、精英和 Boss 分池，精英、Boss 和较晚幕的局面有更高抽样权重。
+- 存档保留实际卡组、遗物、药水、血量、地图位置和敌人遭遇。每次练习独立重采样抽牌和后续战斗随机性。打完后按单场胜负与战损计算奖励。战损沿用当前奖励设置中的每点掉血惩罚，若该项为零，则按最大生命值归一化。
+- `practice/*` 记录池大小、练习决策占比、胜率、战损和精英与 Boss 的样本占比。整局胜率和过幕率继续由从开局打的对局统计。
+- 同一课程阶段可用 `--resume` 恢复训练及练习价值头。存档池在内存中维护，续训后由新的完整对局重新填充，尚无可用存档时槽位会从开局采样。
+
 ## TensorBoard
 
 在服务器上的项目目录运行，`runs` 下的不同实验可以放在同一张图上比较。

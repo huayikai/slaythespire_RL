@@ -67,6 +67,7 @@ class FlatPolicy(nn.Module):
         self.encoder = mlp(N.OBS_SIZE - 1, hidden, hidden)
         self.actor = nn.Linear(hidden, N.N_ACTIONS)
         self.critic = nn.Linear(hidden, 1)
+        self.practice_critic = None
 
     def encode(self, obs):
         # Column 30 is unnecessary and can contain a debug-only RNG counter.
@@ -76,12 +77,18 @@ class FlatPolicy(nn.Module):
         clean = torch.cat((obs[:, :30], obs[:, 31:start], map_numbers, obs[:, start + rows * width:]), dim=1)
         return self.encoder(scaled(clean))
 
-    def forward(self, obs, mask, previews=None):
+    def forward(self, obs, mask, previews=None, practice=None):
         x = self.encode(obs)
-        return self.actor(x), self.critic(x).squeeze(-1)
+        return self.actor(x), self.value_heads(x, practice)
 
-    def value(self, obs):
-        return self.critic(self.encode(obs)).squeeze(-1)
+    def value_heads(self, state, practice):
+        value = self.critic(state).squeeze(-1)
+        if practice is not None:
+            value = torch.where(practice, self.practice_critic(state).squeeze(-1), value)
+        return value
+
+    def value(self, obs, practice=None):
+        return self.value_heads(self.encode(obs), practice)
 
 
 class EntityPolicy(nn.Module):
@@ -126,6 +133,7 @@ class EntityPolicy(nn.Module):
         self.macro_actor = mlp(4 * d, 2 * d, 1)
         self.combat_value = mlp(d, d, 1)
         self.macro_value = mlp(d, d, 1)
+        self.practice_critic = None
         self.no_reference = nn.Parameter(torch.zeros(d))
         self.content_prior = content_prior
         # Same enum-based target rule as Env::isValid / potionRequiresTarget.
@@ -256,12 +264,15 @@ class EntityPolicy(nn.Module):
         _, _, enemy_ctx, hand_ctx, pot_ctx, _, _, _ = ctx.split(offset + [len(piles)], dim=1)
         return state, battle, (enemy_ctx, hand_ctx, pot_ctx, choices, hand[..., 4].bool(), potion_ids)
 
-    def value_heads(self, state, battle):
-        return torch.where(battle, self.combat_value(state).squeeze(-1), self.macro_value(state).squeeze(-1))
+    def value_heads(self, state, battle, practice=None):
+        value = torch.where(battle, self.combat_value(state).squeeze(-1), self.macro_value(state).squeeze(-1))
+        if practice is not None:
+            value = torch.where(practice, self.practice_critic(state).squeeze(-1), value)
+        return value
 
-    def value(self, obs):
+    def value(self, obs, practice=None):
         state, battle, _ = self.encode(obs)
-        return self.value_heads(state, battle)
+        return self.value_heads(state, battle, practice)
 
     def candidate_references(self, state, battle, entities):
         enemy, hand, pots, choices, hand_targets, pot_ids = entities
@@ -278,7 +289,7 @@ class EntityPolicy(nn.Module):
                             none.expand(-1, pots.size(1) + choices.size(1) + 2, -1)), dim=1)
         return source, target
 
-    def forward(self, obs, mask, previews=None):
+    def forward(self, obs, mask, previews=None, practice=None):
         state, battle, entities = self.encode(obs)
         source, target = self.candidate_references(state, battle, entities)
         sizes = (N.ACT_POTION, N.ACT_DISCARD - N.ACT_POTION, N.ACT_END_TURN - N.ACT_DISCARD,
@@ -291,7 +302,7 @@ class EntityPolicy(nn.Module):
         x = torch.cat((source[row, action], target[row, action], action_features, state[row]), dim=-1)
         score = torch.where(battle[row], self.combat_actor(x).squeeze(-1), self.macro_actor(x).squeeze(-1))
         logits = state.new_zeros(mask.shape).index_put((row, action), score)
-        return logits, self.value_heads(state, battle)
+        return logits, self.value_heads(state, battle, practice)
 
 
 def build_model(model, d, layers, heads, content_prior, action_preview=False):

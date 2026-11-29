@@ -2,6 +2,7 @@
 
 import argparse
 from collections import deque
+from copy import deepcopy
 import json
 from pathlib import Path
 import sys
@@ -66,7 +67,7 @@ def normalize_advantage(advantage):
 
 
 class Rollout:
-    def __init__(self, steps, n, action_preview=False):
+    def __init__(self, steps, n, action_preview=False, combat_practice=False):
         shape = (steps, n)
         self.obs = np.empty((*shape, N.OBS_SIZE), dtype=np.float32)
         self.masks = np.empty((*shape, N.N_ACTIONS), dtype=np.bool_)
@@ -78,6 +79,7 @@ class Rollout:
         self.trunc = np.empty(shape, dtype=np.bool_)
         self.trunc_values = np.zeros(shape, dtype=np.float32)
         self.previews = np.empty((*shape, N.N_ACTIONS, ACTION_PREVIEW_W), dtype=np.float32) if action_preview else None
+        self.practice = np.empty(shape, dtype=np.bool_) if combat_practice else None
 
     @torch.no_grad()
     def collect(self, env, model, obs, mask, device):
@@ -92,7 +94,11 @@ class Rollout:
             if self.previews is not None:
                 self.previews[t] = env.action_previews()
                 previews = as_tensor(self.previews[t], device)
-            logits, values = model(as_tensor(self.obs[t], device), mask_t, previews)
+            practice = None
+            if self.practice is not None:
+                self.practice[t] = env.practice_mask()
+                practice = as_tensor(self.practice[t], device)
+            logits, values = model(as_tensor(self.obs[t], device), mask_t, previews, practice)
             dist = distribution(logits, mask_t)
             action = dist.sample()
             self.actions[t] = action.cpu().numpy()
@@ -102,10 +108,12 @@ class Rollout:
             self.rewards[t], self.term[t], self.trunc[t] = reward, term, trunc
             if trunc.any():
                 final = as_tensor(info['final_obs'][trunc], device)
-                self.trunc_values[t, trunc] = model.value(final).cpu().numpy()
+                mode = None if self.practice is None else as_tensor(self.practice[t, trunc], device)
+                self.trunc_values[t, trunc] = model.value(final, mode).cpu().numpy()
             mask = info['mask']
             episodes.extend(info['episodes'])
-        return obs, mask, model.value(as_tensor(obs, device)).cpu().numpy(), episodes
+        mode = None if self.practice is None else as_tensor(env.practice_mask(), device)
+        return obs, mask, model.value(as_tensor(obs, device), mode).cpu().numpy(), episodes
 
     def targets(self, last, gamma, lam, macro_lam=None):
         next_values = np.concatenate((self.values[1:], last[None]), axis=0)
@@ -126,14 +134,20 @@ class Rollout:
 def optimize(model, optimizer, batch, last, cfg, device, rng):
     macro_lam = cfg.macro_gae_lambda if cfg.dual_gae else None
     advantage, returns = batch.targets(last, cfg.gamma, cfg.gae_lambda, macro_lam)
+    if batch.practice is not None:
+        advantage[batch.practice] = normalize_advantage(advantage[batch.practice])
+    full = np.ones_like(advantage, dtype=bool) if batch.practice is None else ~batch.practice
     if cfg.dual_gae:
         battle = batch.obs[..., BATTLE_COL].astype(bool)
-        advantage[battle] = normalize_advantage(advantage[battle])
-        advantage[~battle] = normalize_advantage(advantage[~battle])
-    else:
+        for group in (full & battle, full & ~battle):
+            advantage[group] = normalize_advantage(advantage[group])
+    elif batch.practice is None:
         advantage = (advantage - advantage.mean()) / max(float(advantage.std()), 1e-8)
+    elif full.any():
+        advantage[full] = normalize_advantage(advantage[full])
     total = batch.actions.size
     previews = None if batch.previews is None else batch.previews.reshape(total, N.N_ACTIONS, ACTION_PREVIEW_W)
+    practice = None if batch.practice is None else batch.practice.ravel()
     arrays = (batch.obs.reshape(total, N.OBS_SIZE), batch.masks.reshape(total, N.N_ACTIONS),
               batch.actions.ravel(), batch.logps.ravel(), advantage.ravel(), returns.ravel())
     sums = np.zeros(7, dtype=np.float64)
@@ -145,7 +159,8 @@ def optimize(model, optimizer, batch, last, cfg, device, rng):
             idx = order[start:start + cfg.minibatch]
             obs, mask, action, old_logp, adv, target = (as_tensor(x[idx], device) for x in arrays)
             preview = None if previews is None else as_tensor(previews[idx], device)
-            logits, value = model(obs, mask, preview)
+            mode = None if practice is None else as_tensor(practice[idx], device)
+            logits, value = model(obs, mask, preview, mode)
             dist = distribution(logits, mask)
             log_ratio = dist.log_prob(action) - old_logp
             ratio = log_ratio.exp()
@@ -278,10 +293,11 @@ def evaluate(model, cfg, episodes, seed, device):
     return stats
 
 
-def make_env(cfg, n):
+def make_env(cfg, n, training=False):
+    practice = {'practice_slots': n // 2} if training and cfg.combat_practice else {}
     return StsVecEnv(n=n, ascension=cfg.ascension, threads=min(n, cfg.env_threads),
                      max_steps=cfg.max_episode_steps, reward=RewardConfig(**cfg.reward),
-                     final_act=cfg.final_act, record=True, copy=False, characters=cfg.character)
+                     final_act=cfg.final_act, record=True, copy=False, characters=cfg.character, **practice)
 
 
 def model_from_config(cfg):
@@ -291,11 +307,17 @@ def model_from_config(cfg):
 
 def checkpoint(path, model, optimizer, cfg, step, update, rng, device, recent, episodes_total):
     pending = path.with_suffix('.tmp')
+    weights = model.state_dict()
+    practice_value = None
+    if model.practice_critic is not None:
+        practice_value = model.practice_critic.state_dict()
+        weights = {key: value for key, value in weights.items() if not key.startswith('practice_critic.')}
     torch.save({
         'format': 2,
         'env_signature': env_signature(),
         'config': vars(cfg),
-        'model': model.state_dict(),
+        'model': weights,
+        'practice_value': practice_value,
         'optimizer': optimizer.state_dict(),
         'step': step,
         'update': update,
@@ -340,6 +362,8 @@ def parse_args(argv=None):
     reward.add_argument('--progress-reward', action='store_true',
                         help='Shape progress, gold collection and combat HP loss while keeping victory milestones')
     p.add_argument('--num-envs', type=int, default=64)
+    p.add_argument('--combat-practice', action=argparse.BooleanOptionalAction, default=False,
+                   help='Use half of the training slots to practice single fights from real run snapshots')
     p.add_argument('--env-threads', type=int, default=4)
     p.add_argument('--torch-threads', type=int, default=2)
     p.add_argument('--rollout-steps', type=int, default=128)
@@ -377,7 +401,7 @@ def parse_args(argv=None):
             state = read_checkpoint(path)
         except (OSError, ValueError) as exc:
             p.error(f'{path}: {exc}')
-        new_defaults = ('action_preview', 'dual_gae', 'macro_gae_lambda', 'macro_entropy_coef')
+        new_defaults = ('action_preview', 'dual_gae', 'macro_gae_lambda', 'macro_entropy_coef', 'combat_practice')
         saved = {**{key: p.get_default(key) for key in new_defaults}, **state['config']}
         local = {'out', 'resume', 'init_from'}
         if cfg.init_from:
@@ -402,6 +426,8 @@ def parse_args(argv=None):
         p.error('--d-model must be divisible by --heads')
     if cfg.action_preview and cfg.model != 'entity':
         p.error('--action-preview requires --model entity')
+    if cfg.combat_practice and cfg.num_envs < 2:
+        p.error('--combat-practice requires at least two environments')
     if not (all(0 <= x <= 1 for x in (cfg.gamma, cfg.gae_lambda, cfg.macro_gae_lambda)) and 0 < cfg.clip < 1):
         p.error('gamma and both GAE lambdas must be in [0, 1], and clip in (0, 1)')
     for name, minimum, inclusive in (('lr', 0, False), ('max_grad_norm', 0, False),
@@ -472,6 +498,10 @@ def main(argv=None):
             else:
                 weights.pop(key)
         model.load_state_dict(weights)
+    if cfg.combat_practice:
+        model.practice_critic = deepcopy(model.combat_value if cfg.model == 'entity' else model.critic)
+        if state is not None and state.get('practice_value') is not None:
+            model.practice_critic.load_state_dict(state['practice_value'])
     optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr, eps=1e-5)
     recent = deque(maxlen=100)
     step = 0
@@ -499,13 +529,14 @@ def main(argv=None):
                 torch.cuda.set_rng_state(state['cuda_rng'], device)
         print(f'Resuming from step {step}, update {update} with fresh game episodes.', flush=True)
     del state
+    env = make_env(cfg, cfg.num_envs, training=True)
+    obs, info = env.reset(seed=env_seed)
     out = Path(cfg.out)
     out.mkdir(parents=True, exist_ok=False)
     (out / 'config.json').write_text(json.dumps(vars(cfg), indent=2), encoding='utf-8')
-    env = make_env(cfg, cfg.num_envs)
-    obs, info = env.reset(seed=env_seed)
     mask = info['mask']
-    batch = Rollout(cfg.rollout_steps, cfg.num_envs, cfg.action_preview)
+    batch = Rollout(cfg.rollout_steps, cfg.num_envs, cfg.action_preview, cfg.combat_practice)
+    practice_recent = deque(maxlen=100)
     print(f'{cfg.model} on {device}, {sum(p.numel() for p in model.parameters()):,} parameters', flush=True)
     tb = out / 'tensorboard'
     with (out / 'metrics.jsonl').open('w', encoding='utf-8') as log, SummaryWriter(str(tb), flush_secs=10) as writer:
@@ -516,8 +547,11 @@ def main(argv=None):
             stats = optimize(model, optimizer, batch, last, cfg, device, rng)
             update += 1
             step += batch.actions.size
-            episodes_total += len(episodes)
             for ep in episodes:
+                if ep.get('practice'):
+                    practice_recent.append(ep)
+                    continue
+                episodes_total += 1
                 summary = {key: ep[key] for key in ('act', 'floor', 'won', 'final_act', 'truncated', 'return', 'length')}
                 summary['path'] = [room for room in ep['path'] if room['room'] == 'BOSS']
                 recent.append(summary)
@@ -529,6 +563,18 @@ def main(argv=None):
             train_stats = summarize(recent)
             train_stats['episodes_total'] = episodes_total
             row = {'step': step, 'update': update, **speed, 'train': train_stats, **stats}
+            if cfg.combat_practice:
+                n = len(practice_recent)
+                completed = sum(not e['truncated'] for e in practice_recent)
+                row['practice'] = {
+                    'pool_size': env.native.practice_pool_size,
+                    'step_share': float(batch.practice.mean()),
+                    'episodes': n,
+                    'win_rate': sum(e['won'] for e in practice_recent) / completed if completed else None,
+                    'mean_hp_lost': sum(e['hp_lost'] for e in practice_recent) / n if n else None,
+                    'boss_share': sum(e['room'] == 'BOSS' for e in practice_recent) / n if n else None,
+                    'elite_share': sum(e['room'] == 'ELITE' for e in practice_recent) / n if n else None,
+                }
             if final or update % cfg.save_every == 0:
                 checkpoint(out / 'latest.pt', model, optimizer, cfg, step, update,
                            rng, device, recent, episodes_total)
@@ -540,6 +586,8 @@ def main(argv=None):
             write_scalars(writer, 'ppo', stats, step)
             write_scalars(writer, 'speed', speed, step)
             write_scalars(writer, 'train', train_stats, step)
+            if cfg.combat_practice:
+                write_scalars(writer, 'practice', row['practice'], step)
             if 'eval' in row:
                 write_scalars(writer, 'eval', row['eval'], step)
             if update == 1 or final or update % cfg.log_every == 0 or 'eval' in row:
