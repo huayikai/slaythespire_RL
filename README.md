@@ -14,7 +14,7 @@ python -m pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/s
 python -c 'from sts1_ppo.train import resolve_device; print(resolve_device("auto"))'
 ```
 
-第一条检查应输出 `3 146`。服务器已有可用的 CUDA 版 PyTorch 时，满足最低版本的安装会保留现有版本。`--device auto` 实测 CUDA 能执行后选用 GPU，否则使用 CPU。正式训练可显式传 `--device cuda`，在 GPU 不可用时尽早报错。所有 `--out` 目录需要是新目录。
+第一条检查应输出 `4 146`。服务器已有可用的 CUDA 版 PyTorch 时，满足最低版本的安装会保留现有版本。`--device auto` 实测 CUDA 能执行后选用 GPU，否则使用 CPU。正式训练可显式传 `--device cuda`，在 GPU 不可用时尽早报错。所有 `--out` 目录需要是新目录。
 
 ## 先跑两次更新
 

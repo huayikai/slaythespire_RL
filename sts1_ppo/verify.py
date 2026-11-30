@@ -6,7 +6,8 @@ import torch
 from sts_rl import RewardConfig, StsVecEnv, native as N
 from sts_rl.rewards import G_POTIONS, ROOM_BOSS, ROOM_ELITE, SMOKE_BOMB
 from sts_rl.vec import random_actions
-from .model import LAYOUT, EntityPolicy, distribution, public_map
+from .card_effects import CARD_EFFECT_NAMES
+from .model import LAYOUT, EntityPolicy, distribution, public_map, scaled
 from .train import Rollout, compute_dual_gae, compute_gae, summarize
 
 
@@ -47,6 +48,63 @@ def check_gae():
     advantages, returns = compute_gae(rewards, values, next_values, term, trunc, 0.5, 1.0)
     np.testing.assert_allclose(advantages, [[4.5, 2], [7, 2], [6.5, 6.5]])
     np.testing.assert_array_equal(advantages, returns)
+
+
+def check_card_effects(model):
+    facts_width = len(N.CARD_FACT_NAMES)
+    columns = {name: i for i, name in enumerate(N.CARD_FACT_NAMES)}
+    columns.update({name: facts_width + i for i, name in enumerate(CARD_EFFECT_NAMES)})
+    facts = model.card_facts
+    fission = N.CARD_IDS.index('Fission') + 1
+    darkness = N.CARD_IDS.index('Darkness') + 1
+    barrage = N.CARD_IDS.index('Barrage') + 1
+    compile_driver = N.CARD_IDS.index('Compile Driver') + 1
+    assert not facts[:, 0].any()
+    assert facts[:, barrage, columns['orb_count_payoff']].gt(0).all()
+    assert facts[:, compile_driver, columns['orb_variety_payoff']].gt(0).all()
+    assert facts[:, fission, columns['evoke_orb']].gt(0).tolist() == [False, True]
+    assert facts[:, fission, columns['remove_orbs_without_evoking']].gt(0).tolist() == [True, False]
+    assert facts[:, darkness, columns['dark_passive_trigger']].gt(0).tolist() == [False, True]
+
+    for card, effect, expected in (
+        ('Hyperbeam', 'self_Focus', [-3.0, -3.0]),
+        ('Reprogram', 'self_Focus', [-1.0, -2.0]),
+        ('Biased Cognition', 'self_Focus', [4.0, 5.0]),
+        ('Biased Cognition', 'focus_change_per_turn', [-1.0, -1.0]),
+        ('Capacitor', 'orb_slots', [2.0, 3.0]),
+        ('Catalyst', 'poison_multiplier', [2.0, 3.0]),
+        ('Bane', 'poison_multiplier', [0.0, 0.0]),
+        ('Night Terror', 'next_turn_hand_copies', [3.0, 3.0]),
+        ('Loop', 'orb_passive_triggers_at_turn_start', [1.0, 2.0]),
+    ):
+        row = N.CARD_IDS.index(card) + 1
+        torch.testing.assert_close(facts[:, row, columns[effect]], scaled(torch.tensor(expected)))
+
+    model.cards(torch.tensor([fission, compile_driver]), torch.tensor([1, 0])).sum().backward()
+    grad = model.card_prior.weight.grad
+    assert grad[:, columns['evoke_orb']].ne(0).all()
+    assert grad[:, columns['orb_variety_payoff']].ne(0).all()
+    model.zero_grad(set_to_none=True)
+
+
+@torch.no_grad()
+def check_pending_nightmares(model):
+    env = StsVecEnv(n=1, threads=1)
+    obs, _ = env.reset(seed=42)
+    obs = torch.from_numpy(obs.copy()).expand(3, -1).clone()
+    start = LAYOUT['class'][0] + N.CLASS_RETAIN + LAYOUT['hand'][1] + 1
+    entry = torch.tensor([N.CARD_IDS.index('Limit Break') + 1, 1, 3])
+    obs[1:, start:start + 3] = entry
+    obs[2, start + 3:start + 6] = entry
+    player_tokens = []
+    hook = model.encoder.register_forward_pre_hook(lambda _, args: player_tokens.append(args[0][:, 1]))
+    try:
+        model.encode(obs)
+    finally:
+        hook.remove()
+    empty, one, two = player_tokens[0]
+    assert not torch.allclose(one, empty)
+    torch.testing.assert_close(two - empty, 2 * (one - empty))
 
 
 def check_dual_gae():
@@ -241,6 +299,8 @@ def main():
     torch.manual_seed(17)
     model = EntityPolicy(d=32, layers=1, heads=4).eval()
     check_action_references(model)
+    check_card_effects(model)
+    check_pending_nightmares(model)
     check_gae()
     check_dual_gae()
     check_episode_metrics()
@@ -250,7 +310,7 @@ def main():
     if getattr(N, 'ACTION_PREVIEW_VERSION', None) == 1:
         check_action_previews(model)
     screens = check_public_and_rollouts(model)
-    print(f'PASS: candidate references, single and dual GAE, rewards, episode metrics, rollout log probabilities, A20 observations ({screens})')
+    print(f'PASS: candidate references, card effects, single and dual GAE, rewards, episode metrics, rollout log probabilities, A20 observations ({screens})')
 
 
 if __name__ == '__main__':

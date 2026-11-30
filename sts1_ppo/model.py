@@ -9,6 +9,8 @@ from torch import nn
 
 from sts_rl import native as N
 
+from .card_effects import card_features
+
 
 LAYOUT = N.OBS_LAYOUT
 CHOICE = dict(zip(N.CHOICE_KINDS, range(len(N.CHOICE_KINDS))))
@@ -19,8 +21,8 @@ ACTION_PREVIEW_W = 5
 
 
 def env_signature():
-    if N.OBS_VERSION != 3 or N.N_ACTIONS != 146:
-        raise RuntimeError("Expected slaythespire_env OBS_VERSION=3 and N_ACTIONS=146")
+    if N.OBS_VERSION != 4 or N.N_ACTIONS != 146:
+        raise RuntimeError("Rebuild slaythespire_env for OBS_VERSION=4 and N_ACTIONS=146")
     vocab = [N.CARD_IDS, N.MONSTER_NAMES, N.POTION_NAMES, N.RELIC_NAMES, N.ROOM_NAMES,
              N.EVENT_NAMES, N.ENCOUNTER_NAMES, N.INTENT_NAMES, N.SCREEN_NAMES, N.CHOICE_KINDS,
              N.PLAYER_STATUS_NAMES, N.MONSTER_STATUS_NAMES, N.CHARACTERS, N.STANCE_NAMES, N.ORB_NAMES]
@@ -121,9 +123,10 @@ class EntityPolicy(nn.Module):
         self.global_numbers = nn.Linear(20, d)
         self.player_numbers = nn.Linear(LAYOUT['player'][2] + 2 + LAYOUT['class'][2] - N.CLASS_DEFECT, d)
         self.monster_numbers = nn.Linear(LAYOUT['monsters'][2] - 2, d)
-        self.hand_numbers = nn.Linear(5, d)
+        self.hand_numbers = nn.Linear(LAYOUT['hand'][2] - 1, d)
+        self.pile_card_numbers = nn.Linear(1, d, bias=False)
         self.relic_counter = nn.Linear(1, d)
-        self.choice_numbers = nn.Linear(7, d)
+        self.choice_numbers = nn.Linear(10, d)
         self.map_edges = nn.Embedding(9, d)
         self.map_row = nn.Linear(7 * d + 1, d)
         self.pool_item = mlp(d, d, d)
@@ -143,7 +146,7 @@ class EntityPolicy(nn.Module):
             raise RuntimeError('Unexpected STS1 potion table')
         self.register_buffer('potion_targeted', torch.tensor([False] + [name in target_names for name in N.POTION_NAMES]))
         if content_prior:
-            self._add_content('card', N.CARD_FACTS)
+            self._add_content('card', card_features(N.CARD_IDS, N.CARD_FACT_NAMES, N.CARD_FACTS))
             self._add_content('potion', N.POTION_FACTS)
             self._add_content('relic', N.RELIC_FACTS)
         self.preview_projection = None
@@ -198,6 +201,10 @@ class EntityPolicy(nn.Module):
         content = content * (card | matching).unsqueeze(-1)
         content = content + self.relics(torch.where(relic, ids, 0)) + self.potions(torch.where(potion, ids, 0))
         content = content + self.room_id(torch.where(map_pick, q[..., 2].long(), 0)) + map_vec
+        offer = q[..., N.CHOICE_EVENT:]
+        offered_card = offer[..., 3].long()
+        content = content + self.cards(offered_card, offer[..., 4].long()) * offered_card.ne(0).unsqueeze(-1)
+        content = content + self.potions(offer[..., 5].long()) + self.relics(offer[..., 6].long())
         # Choice columns vary by screen: e.g. price in shop, picked flag in a combat grid.
         amount = torch.where(card | matching | relic | potion, 0.0, q[..., 1])
         detail = torch.where(map_pick, 0.0, q[..., 2])
@@ -205,6 +212,7 @@ class EntityPolicy(nn.Module):
         other = q[..., 3] - price
         ordered = battle[:, None] | (screen == SCREEN['CARD_SELECT'])[:, None] | matching | (kinds == 0)
         nums = torch.stack((amount, detail, price, other, q[..., 4], q[..., 5], pos * ordered), dim=-1)
+        nums = torch.cat((nums, offer[..., :3]), dim=-1)
         valid = (kinds != 0) | (q[..., 5] > 0)
         return self.choice_kind(kinds) + content + self.choice_numbers(scaled(nums)), valid
 
@@ -223,10 +231,10 @@ class EntityPolicy(nn.Module):
         cls_tail = cls[:, N.CLASS_RETAIN + LAYOUT['hand'][1]:]
         extra = torch.cat((cls[:, 2:3], cls_tail[:, :1], cls[:, N.CLASS_DEFECT:]), dim=1)
         player = self.player_numbers(scaled(torch.cat((player, extra), dim=1))) + self.stance(cls[:, 1].long())
-        # Nightmare contains card IDs; embed them separately from numeric fields.
+        # Each pending selection adds copies at turn start, even for identical cards.
         nightmares = cls_tail[:, 1:13].reshape(-1, 4, 3)
-        player = player + masked_mean(self.cards(nightmares[..., 0].long(), nightmares[..., 1].long())
-                                      * scaled(nightmares[..., 2:3]), nightmares[..., 0] > 0)
+        pending_copies = self.cards(nightmares[..., 0].long(), nightmares[..., 1].long())
+        player = player + (pending_copies * scaled(nightmares[..., 2:3])).sum(dim=1)
         monsters = block(obs, 'monsters')
         monster_ids = monsters[..., 0].long()
         enemy = self.monster_id(monster_ids) + self.intent(monsters[..., 7].long())
@@ -252,8 +260,10 @@ class EntityPolicy(nn.Module):
         choices, choice_valid = self.choice_encoding(q, screen, battle, g, nodes, qpos)
         piles = []
         for i, name in enumerate(('draw', 'discard', 'exhaust', 'deck')):
-            pile = block(obs, name).long()
-            piles.append(self.pool(self.cards(pile[..., 0], pile[..., 1]), pile[..., 0] > 0, 7 + i))
+            pile = block(obs, name)
+            cards = self.cards(pile[..., 0].long(), pile[..., 1].long())
+            cards = cards + self.pile_card_numbers(scaled(pile[..., 2:3]))
+            piles.append(self.pool(cards, pile[..., 0] > 0, 7 + i))
         relic = block(obs, 'relics')
         relic_x = self.relics(relic[..., 0].long()) + self.relic_counter(scaled(relic[..., 1:2]))
         piles.append(self.pool(relic_x, relic[..., 0] > 0, 11))
