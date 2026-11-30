@@ -16,8 +16,8 @@ FUTURE_HORIZON = 12
 class AlphaDefectPolicy(EntityPolicy):
     def __init__(self, d=256, layers=6, heads=4, content_prior=True, action_preview=False, character='ironclad'):
         super().__init__(d, layers, heads, content_prior, action_preview)
-        if getattr(N, 'CRITIC_INPUT_VERSION', None) != 2:
-            raise RuntimeError('Rebuild slaythespire_env for AlphaDefect critic input version 2')
+        if getattr(N, 'CRITIC_INPUT_VERSION', None) != 3:
+            raise RuntimeError('Rebuild slaythespire_env for AlphaDefect critic input version 3')
         layer = nn.TransformerEncoderLayer(d, heads, 4 * d, dropout=0, batch_first=True, norm_first=True)
         self.encoder = nn.TransformerEncoder(layer, layers, norm=nn.LayerNorm(d), enable_nested_tensor=False)
         self.pool_item = mlp(d, 2 * d, d)
@@ -223,7 +223,7 @@ class AlphaDefectPolicy(EntityPolicy):
                                 (pc >= a[row] - 1e-6).float(), entropy[row], a[row]), dim=1)
         return features, state
 
-    def _value_input(self, state, privileged):
+    def _value_input(self, state, obs, privileged):
         if privileged is None:
             summary = self.priv_draw(torch.zeros_like(state))
         else:
@@ -236,7 +236,12 @@ class AlphaDefectPolicy(EntityPolicy):
             pooled = (self.cards(ids, upgrades) * weights[..., None]).sum(1)
             summary = self.priv_draw(pooled / weights.sum(1, keepdim=True).clamp_min(1))
             moves = moves.long()
-            move_records = self.priv_move(moves) + self.priv_move_slot.weight
+            move = self.priv_move(moves)
+            slots = self.priv_move_slot.weight
+            owners = self.monster_id(block(obs, 'monsters')[..., 0].long())
+            # Bind each move to its owner before pooling. An additive slot alone
+            # cancels out when two enemies swap moves.
+            move_records = move + slots + move * (owners + slots).tanh()
             summary = summary + self.priv_move_out(masked_mean(move_records, moves.ne(0)))
             ids = torch.cat((encounters, events, relics), dim=1)
             row, slot = ids.nonzero(as_tuple=True)
@@ -266,7 +271,7 @@ class AlphaDefectPolicy(EntityPolicy):
                 first, _, _ = self._score(tokens, valid, decision, battle, mask, candidates)
                 feedback = self._policy_feedback(first, mask, candidates)
         logits, state, future = self._score(tokens, valid, decision, battle, mask, candidates, feedback)
-        value_input = self._value_input(state, privileged)
+        value_input = self._value_input(state, obs, privileged)
         value = self._value(value_input, battle, practice)
         if training_heads:
             detached = value_input.detach()

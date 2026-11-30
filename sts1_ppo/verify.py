@@ -7,7 +7,7 @@ from sts_rl import RewardConfig, StsVecEnv, native as N
 from sts_rl.rewards import G_POTIONS, ROOM_BOSS, ROOM_ELITE, SMOKE_BOMB
 from sts_rl.vec import random_actions
 from .card_effects import CARD_EFFECT_NAMES
-from .model import LAYOUT, EntityPolicy, distribution, public_map, scaled
+from .model import BATTLE_COL, LAYOUT, EntityPolicy, distribution, public_map, scaled
 from .train import Rollout, compute_dual_gae, compute_gae, summarize
 
 
@@ -322,6 +322,50 @@ def check_paper_information_boundary():
     out = model(obs, torch.zeros_like(mask), privileged=hidden)
     assert all(torch.isfinite(x).all() for x in out)
 
+    battle_obs = obs[:1].repeat(2, 1)
+    monster_start, _, monster_width = LAYOUT['monsters']
+    battle_obs[:, monster_start:monster_start + 2 * monster_width:monster_width] = torch.tensor([1, 2])
+    swapped = hidden[:1].repeat(2, 1)
+    swapped[:, draw:draw + 2] = torch.tensor([[1, 2], [2, 1]])
+    inputs = model._value_input(torch.zeros(2, 32), battle_obs, swapped)
+    assert not torch.allclose(inputs[0], inputs[1])
+
+
+def check_delayed_outcomes():
+    from .paper_losses import compute_labels, outcome_minibatches
+
+    batch = Rollout(128, 3, action_preview=True, combat_practice=True, paper=True)
+    batch.obs.fill(0)
+    batch.obs[..., BATTLE_COL] = 1
+    batch.obs[..., :2] = [40, 80]
+    batch.fight_result.fill(0)
+    batch.after_hp.fill(40)
+    batch.masks.fill(True)
+    batch.previews.fill(7)
+    batch.practice[:] = [False, True, True]
+    batch.privileged.fill(11)
+    assert batch.pending_outcomes.advance(batch) == []
+    aux, _ = compute_labels(batch, None, with_future=False)
+    assert not aux[..., 0].any()
+
+    batch.obs[..., :2] = [35, 80]
+    batch.obs[20:, :, BATTLE_COL] = 0
+    batch.fight_result[19] = [1, -1, 2]
+    batch.after_hp[19] = [32, 0, 17]
+    batch.previews.fill(0)
+    batch.privileged.fill(0)
+    resolved = batch.pending_outcomes.advance(batch)
+    packed = list(outcome_minibatches(resolved, 100))
+    assert [len(rows[0]) for rows in packed] == [100, 100, 56]
+    obs, _, previews, practice, privileged, labels = map(np.concatenate, zip(*packed))
+    assert (obs[:, 0] == 40).all() and (previews == 7).all() and (privileged == 11).all()
+    assert not practice[:128].any() and practice[128:].all()
+    expected = np.repeat([[1, 1, 0.1], [1, 0, 0.5]], 128, axis=0)
+    np.testing.assert_allclose(labels, expected)
+    aux, _ = compute_labels(batch, None, with_future=False)
+    assert aux[..., 0].sum() == 40
+    assert batch.pending_outcomes.advance(batch) == []
+
 
 def main():
     torch.set_num_threads(2)
@@ -340,8 +384,9 @@ def main():
         check_action_previews(model)
     screens = check_public_and_rollouts(model)
     check_paper_information_boundary()
+    check_delayed_outcomes()
     print(f'PASS: candidate references, card effects, single and dual GAE, rewards, episode metrics, rollout log probabilities, A20 observations ({screens})')
-    print('PASS: AlphaDefect actor is invariant to critic-only inputs')
+    print('PASS: AlphaDefect critic input isolation, move ownership and cross-rollout fight labels')
 
 
 if __name__ == '__main__':

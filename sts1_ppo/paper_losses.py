@@ -39,6 +39,56 @@ def record_combat_step(batch, t, obs, final_obs, won):
     batch.after_enemy[t] = enemy_fraction(after)
 
 
+def outcome_labels(obs, result, after_hp):
+    valid = (obs[..., BATTLE_COL] != 0) & (np.abs(result) == 1)
+    won = np.broadcast_to(result == 1, valid.shape)
+    hp_loss = (obs[..., 0] - after_hp) / obs[..., 1].clip(1, None)
+    return np.stack((valid, won, hp_loss.clip(-1, 1)), axis=-1)
+
+
+class PendingCombatOutcomes:
+    """Keep earlier rollout fragments until each slot's current fight resolves."""
+
+    def __init__(self, count):
+        self.by_slot = [[] for _ in range(count)]
+
+    def advance(self, batch):
+        ongoing = (batch.obs[..., BATTLE_COL] != 0) & (batch.fight_result == 0)
+        inputs = (batch.obs, batch.masks, batch.previews, batch.practice, batch.privileged)
+        completed = []
+        for slot, pending in enumerate(self.by_slot):
+            boundaries = np.flatnonzero(~ongoing[:, slot])
+            if boundaries.size:
+                end = boundaries[0]
+                result = batch.fight_result[end, slot]
+                if abs(result) == 1:
+                    completed.extend((rows, result, batch.after_hp[end, slot]) for rows in pending)
+                pending.clear()
+            if ongoing[-1, slot]:
+                start = boundaries[-1] + 1 if boundaries.size else 0
+                pending.append(tuple(x[start:, slot].copy() if x is not None else None for x in inputs))
+        return completed
+
+
+def outcome_minibatches(completed, size):
+    chunks = []
+    remaining = size
+    for rows, result, hp in completed:
+        start = 0
+        while start < len(rows[0]):
+            stop = min(start + remaining, len(rows[0]))
+            part = tuple(x[start:stop] if x is not None else None for x in rows)
+            chunks.append((*part, outcome_labels(part[0], result, hp)))
+            remaining -= stop - start
+            start = stop
+            if remaining == 0:
+                yield tuple(np.concatenate(column) if column[0] is not None else None for column in zip(*chunks))
+                chunks.clear()
+                remaining = size
+    if chunks:
+        yield tuple(np.concatenate(column) if column[0] is not None else None for column in zip(*chunks))
+
+
 def compute_labels(batch, last, with_future):
     steps, count = batch.actions.shape
     battle = batch.obs[..., BATTLE_COL].astype(bool)
@@ -58,10 +108,7 @@ def compute_labels(batch, last, with_future):
         found = end < steps
         bound = np.minimum(end, steps - 1)
         outcome = batch.fight_result[bound, slots]
-        valid = battle[t] & found & (np.abs(outcome) == 1)
-        aux[t, :, 0] = valid
-        aux[t, :, 1] = outcome == 1
-        aux[t, :, 2] = np.clip((hp[t] - batch.after_hp[bound, slots]) / max_hp[t], -1, 1)
+        aux[t] = outcome_labels(batch.obs[t], np.where(found, outcome, 0), batch.after_hp[bound, slots])
         if with_future:
             stop = np.minimum(end, t + FUTURE_HORIZON - 1)
             covered = stop < steps
@@ -79,6 +126,13 @@ def compute_labels(batch, last, with_future):
     return aux, future
 
 
+def combat_outcome_loss(prediction, labels):
+    win_loss = F.binary_cross_entropy_with_logits(prediction[:, 0], labels[:, 1], reduction='none')
+    hp_loss = (prediction[:, 1] - labels[:, 2]).square()
+    valid = labels[:, 0]
+    return ((win_loss + 4 * hp_loss) * valid).sum() / valid.sum().clamp_min(1)
+
+
 def paper_losses(model, output, action, target, aux, future):
     _, _, hl, outcome, readout, (row, candidate) = output
     # Gaussian mass per value bin, clipped to the published support.
@@ -89,9 +143,7 @@ def paper_losses(model, output, action, target, aux, future):
     bins = cdf.diff(dim=1)
     bins = bins / bins.sum(1, keepdim=True).clamp_min(1e-8)
     hl_loss = -(F.log_softmax(hl, dim=1) * bins).sum(1).mean()
-    win_loss = F.binary_cross_entropy_with_logits(outcome[:, 0], aux[:, 1], reduction='none')
-    hp_loss = (outcome[:, 1] - aux[:, 2]).square()
-    outcome_loss = ((win_loss + 4 * hp_loss) * aux[:, 0]).sum() / aux[:, 0].sum().clamp_min(1)
+    outcome_loss = combat_outcome_loss(outcome, aux)
     future_loss = hl_loss.new_zeros(())
     if future is not None:
         chosen = candidate == action[row]

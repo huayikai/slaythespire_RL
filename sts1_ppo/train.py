@@ -85,6 +85,10 @@ class Rollout:
         self.after_hp = np.empty(shape, dtype=np.float32) if paper else None
         self.after_enemy = np.empty(shape, dtype=np.float32) if paper else None
         self.fight_result = np.empty(shape, dtype=np.int8) if paper else None
+        self.pending_outcomes = None
+        if paper:
+            from .paper_losses import PendingCombatOutcomes
+            self.pending_outcomes = PendingCombatOutcomes(n)
 
     @torch.no_grad()
     def collect(self, env, model, obs, mask, device):
@@ -177,6 +181,7 @@ def optimize(model, optimizer, batch, last, cfg, device, rng):
     if paper:
         from .paper_losses import compute_labels, paper_losses
         aux, future = compute_labels(batch, last, model.future_readout is not None)
+        delayed = batch.pending_outcomes.advance(batch)
         privileged = batch.privileged.reshape(total, -1)
         aux = aux.reshape(total, 3)
         future = future.reshape(total, 6) if future is not None else None
@@ -234,10 +239,32 @@ def optimize(model, optimizer, batch, last, cfg, device, rng):
     stats = dict(zip(names, (sums / samples).tolist()))
     if paper:
         stats.update(zip(('hl_loss', 'fight_outcome_loss', 'future_readout_loss'), (paper_sums / samples).tolist()))
+        stats.update(optimize_delayed_outcomes(model, optimizer, delayed, cfg, device))
     stats['epochs_done'] = epoch + 1
     var = float(returns.var())
     stats['explained_variance'] = 1.0 - float((returns - batch.values).var()) / var if var > 1e-8 else None
     return stats
+
+
+def optimize_delayed_outcomes(model, optimizer, completed, cfg, device):
+    from .paper_losses import combat_outcome_loss, outcome_minibatches
+
+    loss_sum, samples = 0.0, 0
+    for minibatch in outcome_minibatches(completed, cfg.minibatch):
+        obs, mask, previews, practice, privileged, labels = (
+            as_tensor(x, device) if x is not None else None for x in minibatch
+        )
+        prediction = model(obs, mask, previews, practice, privileged, training_heads=True)[3]
+        loss = combat_outcome_loss(prediction, labels)
+        # These rows came from older policies and only supply supervised labels.
+        optimizer.zero_grad(set_to_none=True)
+        (0.25 * loss).backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm, error_if_nonfinite=True)
+        optimizer.step()
+        loss_sum += loss.detach().item() * len(labels)
+        samples += len(labels)
+    return {'delayed_outcome_samples': samples,
+            'delayed_outcome_loss': loss_sum / samples if samples else None}
 
 
 def summarize(episodes):
