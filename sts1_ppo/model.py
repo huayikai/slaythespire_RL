@@ -216,7 +216,18 @@ class EntityPolicy(nn.Module):
         valid = (kinds != 0) | (q[..., 5] > 0)
         return self.choice_kind(kinds) + content + self.choice_numbers(scaled(nums)), valid
 
-    def encode(self, obs, practice=None):
+    def creature_embeddings(self, player, extra, cls, monsters):
+        player_x = self.player_numbers(scaled(torch.cat((player, extra), dim=1)))
+        enemy = self.monster_id(monsters[..., 0].long()) + self.intent(monsters[..., 7].long())
+        enemy = enemy + self.monster_numbers(scaled(torch.cat((monsters[..., 1:7], monsters[..., 8:]), dim=-1)))
+        return player_x + self.stance(cls[:, 1].long()), enemy
+
+    def map_records(self, nodes, map_valid, screen):
+        row_pos = torch.arange(15, device=nodes.device).expand(nodes.size(0), 15).unsqueeze(-1) / 14
+        rows = self.map_row(torch.cat((nodes.flatten(2), row_pos), dim=-1))
+        return rows, map_valid.any(dim=2) & (screen == SCREEN['MAP'])[:, None]
+
+    def records(self, obs, practice):
         g = block(obs, 'global')[:, 0]
         cls = block(obs, 'class')[:, 0]
         battle = g[:, 7].bool()
@@ -228,17 +239,15 @@ class EntityPolicy(nn.Module):
         if self.mode_embedding is not None and practice is not None:
             glob = glob + self.mode_embedding(practice.long())
         player = block(obs, 'player')[:, 0]
+        monsters = block(obs, 'monsters')
         cls_tail = cls[:, N.CLASS_RETAIN + LAYOUT['hand'][1]:]
         extra = torch.cat((cls[:, 2:3], cls_tail[:, :1], cls[:, N.CLASS_DEFECT:]), dim=1)
-        player = self.player_numbers(scaled(torch.cat((player, extra), dim=1))) + self.stance(cls[:, 1].long())
+        player, enemy = self.creature_embeddings(player, extra, cls, monsters)
         # Each pending selection adds copies at turn start, even for identical cards.
         nightmares = cls_tail[:, 1:13].reshape(-1, 4, 3)
         pending_copies = self.cards(nightmares[..., 0].long(), nightmares[..., 1].long())
         player = player + (pending_copies * scaled(nightmares[..., 2:3])).sum(dim=1)
-        monsters = block(obs, 'monsters')
         monster_ids = monsters[..., 0].long()
-        enemy = self.monster_id(monster_ids) + self.intent(monsters[..., 7].long())
-        enemy = enemy + self.monster_numbers(scaled(torch.cat((monsters[..., 1:7], monsters[..., 8:]), dim=-1)))
         hand = block(obs, 'hand')
         hand_ids = hand[..., 0].long()
         retain = cls[:, N.CLASS_RETAIN:N.CLASS_RETAIN + hand.size(1)]
@@ -253,8 +262,7 @@ class EntityPolicy(nn.Module):
         map_valid = rooms > 0
         nodes = self.room_id(rooms) + self.map_edges(edges)
         nodes = nodes * map_valid.unsqueeze(-1)
-        row_pos = torch.arange(15, device=obs.device).expand(obs.size(0), 15).unsqueeze(-1) / 14
-        rows = self.map_row(torch.cat((nodes.flatten(2), row_pos), dim=-1))
+        rows, route_valid = self.map_records(nodes, map_valid, screen)
         q = block(obs, 'choices')
         qpos = torch.arange(q.size(1), device=obs.device).expand_as(q[..., 0])
         choices, choice_valid = self.choice_encoding(q, screen, battle, g, nodes, qpos)
@@ -267,19 +275,23 @@ class EntityPolicy(nn.Module):
         relic = block(obs, 'relics')
         relic_x = self.relics(relic[..., 0].long()) + self.relic_counter(scaled(relic[..., 1:2]))
         piles.append(self.pool(relic_x, relic[..., 0] > 0, 11))
-        piles.append(self.pool(choices, choice_valid, 12))
         core = (glob[:, None], player[:, None], enemy, hand_x, pots, orb_x, rows)
         core = [x + self.type_embedding[i] for i, x in enumerate(core)]
         valid = torch.cat((torch.ones_like(battle[:, None]), battle[:, None], monster_ids != 0,
                            hand_ids != 0, potion_ids != 0, orb_pos < cls[:, 2:3],
-                           map_valid.any(dim=2) & (screen == SCREEN['MAP'])[:, None],
-                           torch.ones_like(g[:, :len(piles)], dtype=torch.bool)), dim=1)
+                           route_valid), dim=1)
+        return core, valid, piles, choices, choice_valid, battle, screen_emb, hand[..., 4].bool(), potion_ids
+
+    def encode(self, obs, practice=None):
+        core, valid, piles, choices, choice_valid, battle, screen_emb, hand_targets, potion_ids = self.records(obs, practice)
+        piles.append(self.pool(choices, choice_valid, 12))
+        valid = torch.cat((valid, valid.new_ones(valid.size(0), len(piles))), dim=1)
         tokens = torch.cat((*core, torch.stack(piles, dim=1)), dim=1)
         ctx = self.encoder(tokens, src_key_padding_mask=~valid)
         state = masked_mean(ctx, valid) + screen_emb
         offset = [x.size(1) for x in core]
         _, _, enemy_ctx, hand_ctx, pot_ctx, _, _, _ = ctx.split(offset + [len(piles)], dim=1)
-        return state, battle, (enemy_ctx, hand_ctx, pot_ctx, choices, hand[..., 4].bool(), potion_ids)
+        return state, battle, (enemy_ctx, hand_ctx, pot_ctx, choices, hand_targets, potion_ids)
 
     def value_heads(self, state, battle, practice=None):
         value = torch.where(battle, self.combat_value(state).squeeze(-1), self.macro_value(state).squeeze(-1))
@@ -322,10 +334,14 @@ class EntityPolicy(nn.Module):
         return logits, self.value_heads(state, battle, practice)
 
 
-def build_model(model, d, layers, heads, content_prior, action_preview=False, practice_mode_embedding=False):
+def build_model(model, d, layers, heads, content_prior, action_preview=False, practice_mode_embedding=False,
+                character='ironclad'):
     if model == 'mlp':
         return FlatPolicy(hidden=2 * d)
     if model == 'entity':
         return EntityPolicy(d=d, layers=layers, heads=heads, content_prior=content_prior,
                             action_preview=action_preview, practice_mode_embedding=practice_mode_embedding)
+    if model == 'alphadefect':
+        from .paper_model import AlphaDefectPolicy
+        return AlphaDefectPolicy(d, layers, heads, content_prior, action_preview, character)
     raise ValueError(f'Unknown model {model!r}')

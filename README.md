@@ -27,6 +27,12 @@ python -m sts1_ppo.train --out runs/smoke --device cpu \
 python -m sts1_ppo.evaluate runs/smoke/latest.pt --device cpu --episodes 4
 ```
 
+### AlphaDefect 论文网络
+
+新训练默认使用 `--model alphadefect`。按论文图 3 和附录 B，默认采用 6 层预归一化 Transformer、宽度 256、4 个注意力头、前馈宽度 1024，并使用五个牌堆／遗物池化槽、战斗与运营双头。铁甲战士使用论文对应版本的二次编码和 12 决策步候选预测头。原实体基线可通过 `--model entity` 指定。
+
+先重新编译环境仓库，确认 `native.CRITIC_INPUT_VERSION == 2`。训练时价值头和战斗结果辅助头额外接收真实抽牌顺序、复制战斗状态后结束当前回合得到的下一个敌方动作、当前已生成的完整遭遇队列和 Boss、五类遗物池、剩余事件候选池。策略只读取公开观测，评测不请求额外输入。STS1 在进入下一幕时才生成该幕遭遇，并在进入问号房时抽事件。
+
 短练习刻意将一局限制在 40 步，以触发截断和自动重置。胜率通常为零，检查训练指标有限、胜负与截断有区分、检查点可读即可。
 
 ## A0 对照与评估

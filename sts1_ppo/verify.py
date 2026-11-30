@@ -294,6 +294,35 @@ def check_public_and_rollouts(model):
     return ', '.join(sorted(names))
 
 
+@torch.no_grad()
+def check_paper_information_boundary():
+    from .paper_model import AlphaDefectPolicy
+
+    model = AlphaDefectPolicy(d=32, layers=1, heads=4).eval()
+    env = StsVecEnv(n=2, threads=1)
+    env.native.enable_critic_training()
+    obs, info = env.reset(seed=42)
+    obs, mask = torch.from_numpy(obs), torch.from_numpy(info['mask']).bool()
+    hidden = torch.from_numpy(env.native.critic_inputs())
+    altered = hidden.clone()
+    altered[:, :4] = torch.tensor([N.CARD_IDS.index('Bash') + 1, 0, N.CARD_IDS.index('Anger') + 1, 1])
+    draw, moves, encounters, events, _ = N.CRITIC_INPUT_LAYOUT
+    assert hidden[:, draw + moves:draw + moves + encounters].count_nonzero() > 6
+    altered[:, draw] = 1
+    altered[:, draw + moves:draw + moves + encounters + events] = 0
+    model.priv_move_out.weight.copy_(torch.eye(32))
+    model.future_content[-1].weight.copy_(torch.eye(32))
+    left, left_value = model(obs, mask, privileged=hidden)
+    right, right_value = model(obs, mask, privileged=altered)
+    public, public_value = model(obs, mask)
+    torch.testing.assert_close(left, right, rtol=0, atol=0)
+    torch.testing.assert_close(left, public, rtol=0, atol=0)
+    assert not torch.allclose(left_value, right_value)
+    assert torch.isfinite(public_value).all()
+    out = model(obs, torch.zeros_like(mask), privileged=hidden)
+    assert all(torch.isfinite(x).all() for x in out)
+
+
 def main():
     torch.set_num_threads(2)
     torch.manual_seed(17)
@@ -310,7 +339,9 @@ def main():
     if getattr(N, 'ACTION_PREVIEW_VERSION', None) == 1:
         check_action_previews(model)
     screens = check_public_and_rollouts(model)
+    check_paper_information_boundary()
     print(f'PASS: candidate references, card effects, single and dual GAE, rewards, episode metrics, rollout log probabilities, A20 observations ({screens})')
+    print('PASS: AlphaDefect actor is invariant to critic-only inputs')
 
 
 if __name__ == '__main__':

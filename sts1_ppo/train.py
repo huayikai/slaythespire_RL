@@ -68,7 +68,7 @@ def normalize_advantage(advantage):
 
 
 class Rollout:
-    def __init__(self, steps, n, action_preview=False, combat_practice=False):
+    def __init__(self, steps, n, action_preview=False, combat_practice=False, paper=False):
         shape = (steps, n)
         self.obs = np.empty((*shape, N.OBS_SIZE), dtype=np.float32)
         self.masks = np.empty((*shape, N.N_ACTIONS), dtype=np.bool_)
@@ -81,6 +81,10 @@ class Rollout:
         self.trunc_values = np.zeros(shape, dtype=np.float32)
         self.previews = np.empty((*shape, N.N_ACTIONS, ACTION_PREVIEW_W), dtype=np.float32) if action_preview else None
         self.practice = np.empty(shape, dtype=np.bool_) if combat_practice else None
+        self.privileged = np.empty((*shape, N.CRITIC_INPUT_W), dtype=np.int16) if paper else None
+        self.after_hp = np.empty(shape, dtype=np.float32) if paper else None
+        self.after_enemy = np.empty(shape, dtype=np.float32) if paper else None
+        self.fight_result = np.empty(shape, dtype=np.int8) if paper else None
 
     @torch.no_grad()
     def collect(self, env, model, obs, mask, device):
@@ -99,7 +103,11 @@ class Rollout:
             if self.practice is not None:
                 self.practice[t] = env.practice_mask()
                 practice = as_tensor(self.practice[t], device)
-            logits, values = model(as_tensor(self.obs[t], device), mask_t, previews, practice)
+            kwargs = {}
+            if self.privileged is not None:
+                self.privileged[t] = env.native.critic_inputs()
+                kwargs['privileged'] = as_tensor(self.privileged[t], device)
+            logits, values = model(as_tensor(self.obs[t], device), mask_t, previews, practice, **kwargs)
             dist = distribution(logits, mask_t)
             action = dist.sample()
             self.actions[t] = action.cpu().numpy()
@@ -107,14 +115,28 @@ class Rollout:
             self.values[t] = values.cpu().numpy()
             obs, reward, term, trunc, info = env.step(self.actions[t])
             self.rewards[t], self.term[t], self.trunc[t] = reward, term, trunc
+            if self.privileged is not None:
+                from .paper_losses import record_combat_step
+                record_combat_step(self, t, obs, info['final_obs'], env.native.won)
             if trunc.any():
                 final = as_tensor(info['final_obs'][trunc], device)
                 mode = None if self.practice is None else as_tensor(self.practice[t, trunc], device)
-                self.trunc_values[t, trunc] = model.value(final, mode).cpu().numpy()
+                tail = {}
+                if self.privileged is not None:
+                    tail = {'mask': as_tensor(env.native.final_critic_mask[trunc], device),
+                            'privileged': as_tensor(env.native.critic_inputs(final=True)[trunc], device)}
+                    if self.previews is not None:
+                        tail['previews'] = as_tensor(env.native.final_critic_previews[trunc], device)
+                self.trunc_values[t, trunc] = model.value(final, mode, **tail).cpu().numpy()
             mask = info['mask']
             episodes.extend(info['episodes'])
         mode = None if self.practice is None else as_tensor(env.practice_mask(), device)
-        return obs, mask, model.value(as_tensor(obs, device), mode).cpu().numpy(), episodes
+        tail = {}
+        if self.privileged is not None:
+            tail = {'mask': as_tensor(mask, device), 'privileged': as_tensor(env.native.critic_inputs(), device)}
+            if self.previews is not None:
+                tail['previews'] = as_tensor(env.action_previews(), device)
+        return obs, mask, model.value(as_tensor(obs, device), mode, **tail).cpu().numpy(), episodes
 
     def targets(self, last, gamma, lam, macro_lam=None):
         next_values = np.concatenate((self.values[1:], last[None]), axis=0)
@@ -151,6 +173,14 @@ def optimize(model, optimizer, batch, last, cfg, device, rng):
     practice = None if batch.practice is None else batch.practice.ravel()
     arrays = (batch.obs.reshape(total, N.OBS_SIZE), batch.masks.reshape(total, N.N_ACTIONS),
               batch.actions.ravel(), batch.logps.ravel(), advantage.ravel(), returns.ravel())
+    paper = batch.privileged is not None
+    if paper:
+        from .paper_losses import compute_labels, paper_losses
+        aux, future = compute_labels(batch, last, model.future_readout is not None)
+        privileged = batch.privileged.reshape(total, -1)
+        aux = aux.reshape(total, 3)
+        future = future.reshape(total, 6) if future is not None else None
+    paper_sums = np.zeros(3, dtype=np.float64)
     sums = np.zeros(7, dtype=np.float64)
     samples = 0
     model.train()
@@ -162,7 +192,14 @@ def optimize(model, optimizer, batch, last, cfg, device, rng):
             obs, mask, action, old_logp, adv, target = (as_tensor(x[idx], device) for x in arrays)
             preview = None if previews is None else as_tensor(previews[idx], device)
             mode = None if practice is None else as_tensor(practice[idx], device)
-            logits, value = model(obs, mask, preview, mode)
+            if paper:
+                output = model(obs, mask, preview, mode, as_tensor(privileged[idx], device), training_heads=True)
+                logits, value = output[:2]
+                future_target = None if future is None else as_tensor(future[idx], device)
+                hl_loss, outcome_loss, future_loss = paper_losses(model, output, action, target,
+                                                                  as_tensor(aux[idx], device), future_target)
+            else:
+                logits, value = model(obs, mask, preview, mode)
             dist = distribution(logits, mask)
             log_ratio = dist.log_prob(action) - old_logp
             ratio = log_ratio.exp()
@@ -176,6 +213,8 @@ def optimize(model, optimizer, batch, last, cfg, device, rng):
                 entropy_coef = torch.where(obs[:, BATTLE_COL].bool(), cfg.entropy_coef, cfg.macro_entropy_coef)
                 entropy_bonus = (entropy_coef * action_entropy).mean()
             loss = policy_loss + cfg.value_coef * value_loss - entropy_bonus
+            if paper:
+                loss = loss + cfg.value_coef * 0.1 * hl_loss + 0.25 * outcome_loss + 0.05 * future_loss
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm, error_if_nonfinite=True)
@@ -185,12 +224,16 @@ def optimize(model, optimizer, batch, last, cfg, device, rng):
                 clipfrac = ((ratio - 1.0).abs() > cfg.clip).float().mean()
                 metrics = torch.stack((loss, policy_loss, value_loss, entropy, kl, clipfrac, grad_norm))
             sums += metrics.cpu().numpy() * len(idx)
+            if paper:
+                paper_sums += torch.stack((hl_loss, outcome_loss, future_loss)).detach().cpu().numpy() * len(idx)
             samples += len(idx)
         epoch_kl = (sums[4] - previous_kl) / (samples - previous_samples)
         if cfg.target_kl is not None and epoch_kl > 1.5 * cfg.target_kl:
             break
     names = ('total_loss', 'policy_loss', 'value_loss', 'entropy', 'approx_kl', 'clip_fraction', 'grad_norm')
     stats = dict(zip(names, (sums / samples).tolist()))
+    if paper:
+        stats.update(zip(('hl_loss', 'fight_outcome_loss', 'future_readout_loss'), (paper_sums / samples).tolist()))
     stats['epochs_done'] = epoch + 1
     var = float(returns.var())
     stats['explained_variance'] = 1.0 - float((returns - batch.values).var()) / var if var > 1e-8 else None
@@ -318,7 +361,8 @@ def make_env(cfg, n, training=False):
 
 def model_from_config(cfg):
     return build_model(cfg.model, cfg.d_model, cfg.layers, cfg.heads, cfg.content_prior,
-                       getattr(cfg, 'action_preview', False), getattr(cfg, 'practice_mode_embedding', False))
+                       getattr(cfg, 'action_preview', False), getattr(cfg, 'practice_mode_embedding', False),
+                       cfg.character)
 
 
 def checkpoint(path, model, optimizer, cfg, step, update, rng, device, recent, episodes_total):
@@ -367,7 +411,7 @@ def parse_args(argv=None):
     source = p.add_mutually_exclusive_group()
     source.add_argument('--resume', help='Continue the same training stage from a checkpoint')
     source.add_argument('--init-from', help='Start a new training stage with checkpoint model weights')
-    p.add_argument('--model', choices=('entity', 'mlp'), default='entity')
+    p.add_argument('--model', choices=('alphadefect', 'entity', 'mlp'), default='alphadefect')
     p.add_argument('--device', default='auto')
     p.add_argument('--seed', type=int, default=42)
     p.add_argument('--character', choices=('ironclad', 'silent', 'defect', 'watcher'), default='ironclad')
@@ -424,6 +468,9 @@ def parse_args(argv=None):
     p.add_argument('--eval-episodes', type=int, default=32, help='0 disables evaluation')
     p.add_argument('--eval-seed', type=int, default=200001)
     cfg = p.parse_args(argv)
+    if cfg.model == 'alphadefect':
+        p.set_defaults(d_model=256, layers=6, action_preview=True)
+        cfg = p.parse_args(argv)
     state = None
     if cfg.resume or cfg.init_from:
         path = cfg.resume or cfg.init_from
@@ -454,14 +501,14 @@ def parse_args(argv=None):
                  'total_steps', 'd_model', 'layers', 'heads', 'epochs', 'minibatch', 'log_every', 'save_every'):
         if getattr(cfg, name) < 1:
             p.error(f'--{name.replace("_", "-")} must be positive')
-    if cfg.model == 'entity' and cfg.d_model % cfg.heads:
+    if cfg.model != 'mlp' and cfg.d_model % cfg.heads:
         p.error('--d-model must be divisible by --heads')
-    if cfg.action_preview and cfg.model != 'entity':
-        p.error('--action-preview requires --model entity')
+    if cfg.action_preview and cfg.model == 'mlp':
+        p.error('--action-preview requires an entity-based model')
     if cfg.combat_practice and cfg.num_envs < 2:
         p.error('--combat-practice requires at least two environments')
-    if cfg.practice_mode_embedding and cfg.model != 'entity':
-        p.error('--practice-mode-embedding requires --model entity')
+    if cfg.practice_mode_embedding and cfg.model == 'mlp':
+        p.error('--practice-mode-embedding requires an entity-based model')
     if not 0 < cfg.full_run_fraction < 1:
         p.error('--full-run-fraction must be between 0 and 1')
     if cfg.practice_boss_fraction is not None and not 0 <= cfg.practice_boss_fraction <= 1:
@@ -548,7 +595,7 @@ def main(argv=None):
                     else:
                         weights.pop(key)
         model.load_state_dict(weights)
-    if cfg.combat_practice:
+    if cfg.combat_practice and cfg.model != 'alphadefect':
         model.practice_critic = deepcopy(model.combat_value if cfg.model == 'entity' else model.critic)
         if state is not None and state.get('practice_value') is not None:
             model.practice_critic.load_state_dict(state['practice_value'])
@@ -580,12 +627,15 @@ def main(argv=None):
         print(f'Resuming from step {step}, update {update} with fresh game episodes.', flush=True)
     del state
     env = make_env(cfg, cfg.num_envs, training=True)
+    if cfg.model == 'alphadefect':
+        env.native.enable_critic_training()
     obs, info = env.reset(seed=env_seed)
     out = Path(cfg.out)
     out.mkdir(parents=True, exist_ok=False)
     (out / 'config.json').write_text(json.dumps(vars(cfg), indent=2), encoding='utf-8')
     mask = info['mask']
-    batch = Rollout(cfg.rollout_steps, cfg.num_envs, cfg.action_preview, cfg.combat_practice)
+    batch = Rollout(cfg.rollout_steps, cfg.num_envs, cfg.action_preview, cfg.combat_practice,
+                    paper=cfg.model == 'alphadefect')
     practice_recent = deque(maxlen=100)
     practice_boss_results = [deque(maxlen=100) for _ in range(4)]
     print(f'{cfg.model} on {device}, {sum(p.numel() for p in model.parameters()):,} parameters', flush=True)
