@@ -4,7 +4,9 @@
 
 ## 模型
 
-参考开悟决赛的结构设计，以及 `code-hok1v1-IDE-61.1.4 (3).zip` 里能核对的分组注意力和目标查询实现。各类对象复用塔 1 的公开实体编码。地图页面用卷积编码 15×7 房间与连边网格，其他对象按组池化，组向量经多头自注意力交互，再与原始组特征融合。战斗与经营从融合表示生成各自的查询向量，与每个合法动作的候选向量做点积。候选向量含发起实体、目标实体和动作类型。
+采用 AlphaDefect 的实体级注意力。玩家、手牌、怪物、药水、充能球、地图节点和当前选项各自作为独立输入。抽牌堆、弃牌堆、消耗堆、永久牌组和遗物分别池化。玩家和怪物使用 AlphaDefect 的状态和意图编码。地图节点额外融合地图 CNN 提取的邻域特征。
+
+沿用开悟的目标查询思路。战斗与经营各自生成查询向量，与合法动作的候选向量做点积。候选向量使用注意力更新后的发起实体和目标实体，以及动作类型。
 
 两类决策都使用当前观测。塔 1 的动作、目标和模型参数重新训练。训练复用同步 PPO、合法动作掩码、GAE 和断点机制。
 
@@ -28,16 +30,17 @@
 conda activate sts_env
 CUDA_VISIBLE_DEVICES=2 python -m experiments.kaiwu_sts1.train \
   --device cuda --character ironclad --ascension 0 --seed 42 \
-  --num-envs 64 --env-threads 8 --rollout-steps 256 --minibatch 1024 \
-  --out runs/a0_kaiwu_attention_alpha_s42_5m --total-steps 5000000
+  --d-model 256 --layers 2 --heads 4 \
+  --num-envs 64 --env-threads 8 --rollout-steps 256 --minibatch 512 \
+  --out runs/a0_kaiwu_entity_d256_s42_5m --total-steps 5000000
 ```
 
-训练输出包含 `config.json`、`metrics.jsonl`、`latest.pt` 和 TensorBoard 日志。`--total-steps` 按完整采样批次取整。断点续训使用本实验的 `latest.pt`，指定更大的累计步数和新的输出目录。
+训练输出包含 `config.json`、`metrics.jsonl`、`latest.pt` 和 TensorBoard 日志。`--total-steps` 按完整采样批次取整。实体级注意力从随机初始化开始。断点续训使用实体级版本的 `latest.pt`，指定更大的累计步数和新的输出目录。
 
 ```bash
 CUDA_VISIBLE_DEVICES=2 python -m experiments.kaiwu_sts1.train --device cuda \
-  --resume runs/a0_kaiwu_attention_alpha_s42_5m/latest.pt \
-  --out runs/a0_kaiwu_attention_alpha_s42_10m --total-steps 10000000
+  --resume runs/a0_kaiwu_entity_d256_s42_5m/latest.pt \
+  --out runs/a0_kaiwu_entity_d256_s42_10m --total-steps 10000000
 ```
 
 ## 本地检查
@@ -45,6 +48,6 @@ CUDA_VISIBLE_DEVICES=2 python -m experiments.kaiwu_sts1.train --device cuda \
 ```bash
 python -m experiments.kaiwu_sts1.test_rewards
 python -m experiments.kaiwu_sts1.train --device cpu --num-envs 4 --env-threads 2 \
-  --rollout-steps 64 --minibatch 64 --max-episode-steps 32 --total-steps 512 \
+  --d-model 256 --rollout-steps 64 --minibatch 64 --max-episode-steps 32 --total-steps 512 \
   --practice-fraction 0.5 --action-preview --no-tensorboard --out .local-validation/kaiwu-smoke
 ```

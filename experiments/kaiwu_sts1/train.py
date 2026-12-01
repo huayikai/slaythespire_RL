@@ -17,7 +17,7 @@ from .model import KaiwuPolicy
 from .rewards import AlphaDefectEnv
 
 
-MODEL = 'kaiwu_section_attention'
+MODEL = 'kaiwu_entity_attention'
 LOCKED_CONFIG = ('seed', 'character', 'ascension', 'final_act', 'd_model', 'layers', 'heads',
                  'action_preview', 'practice_fraction', 'num_envs', 'max_episode_steps',
                  'gamma', 'gae_lambda', 'dual_gae', 'macro_gae_lambda')
@@ -64,7 +64,7 @@ def parse_args(argv):
     p.add_argument('--tensorboard', action=argparse.BooleanOptionalAction, default=True)
     if saved:
         if saved['config'].get('model') != MODEL or saved['format'] != 2:
-            p.error('--resume needs a checkpoint from this experiment')
+            p.error('--resume needs a Kaiwu entity-attention checkpoint from this experiment')
         defaults = {key: value for key, value in saved['config'].items() if key not in ('resume', 'out')}
         p.set_defaults(**defaults)
     cfg = p.parse_args(argv)
