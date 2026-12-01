@@ -15,11 +15,13 @@ def main():
     p.add_argument('--episodes', type=int, default=100)
     p.add_argument('--seed', type=int, default=None)
     p.add_argument('--ascension', type=int, choices=range(21))
+    p.add_argument('--ema', action=argparse.BooleanOptionalAction, default=True,
+                   help='Use EMA weights when stored in the checkpoint')
     args = p.parse_args()
     if args.episodes <= 0:
         p.error('--episodes must be positive')
     device = resolve_device(args.device)
-    model, cfg, step = load_checkpoint(args.checkpoint, device)
+    model, cfg, step = load_checkpoint(args.checkpoint, device, use_ema=args.ema)
     torch.set_num_threads(cfg.torch_threads)
     if args.ascension is not None:
         cfg.ascension = args.ascension

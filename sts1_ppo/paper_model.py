@@ -11,13 +11,17 @@ from .model import CHOICE, LAYOUT, SCREEN, EntityPolicy, block, masked_mean, mlp
 
 HL_BINS = 128
 FUTURE_HORIZON = 12
+RELIC_LOOKAHEAD = 5
 
 
 class AlphaDefectPolicy(EntityPolicy):
-    def __init__(self, d=256, layers=6, heads=4, content_prior=True, action_preview=False, character='ironclad'):
+    def __init__(self, d=256, layers=6, heads=4, content_prior=True, action_preview=False, character='ironclad',
+                 recycle=False, future_head=True, hl_detach=False):
         super().__init__(d, layers, heads, content_prior, action_preview)
         if getattr(N, 'CRITIC_INPUT_VERSION', None) != 3:
             raise RuntimeError('Rebuild slaythespire_env for AlphaDefect critic input version 3')
+        self.heads = heads
+        self.hl_detach = hl_detach
         layer = nn.TransformerEncoderLayer(d, heads, 4 * d, dropout=0, batch_first=True, norm_first=True)
         self.encoder = nn.TransformerEncoder(layer, layers, norm=nn.LayerNorm(d), enable_nested_tensor=False)
         self.pool_item = mlp(d, 2 * d, d)
@@ -29,7 +33,8 @@ class AlphaDefectPolicy(EntityPolicy):
         self.decision_task = nn.Linear(3, d)
 
         self.player_numbers = nn.Linear(N.N_PLAYER_BASE + 2 + LAYOUT['class'][2] - N.CLASS_DEFECT, d)
-        self.monster_numbers = nn.Linear(N.MONSTER_BASE - 4, d)
+        # Monsters base: [1..6] stats + [11] publicMiscInfo = 7 numeric features (id/intent/dmg/hits/prev_move separate).
+        self.monster_numbers = nn.Linear(N.MONSTER_BASE - 5, d)
         self.player_power_id = nn.Embedding(LAYOUT['player'][2] - N.N_PLAYER_BASE, d)
         self.monster_power_id = nn.Embedding(LAYOUT['monsters'][2] - N.MONSTER_BASE, d)
         self.power_amount = nn.Linear(1, d)
@@ -50,44 +55,68 @@ class AlphaDefectPolicy(EntityPolicy):
         for head in (self.combat_hl, self.macro_hl):
             nn.init.zeros_(head[-1].weight)
             nn.init.zeros_(head[-1].bias)
-        self.register_buffer('hl_edges', torch.linspace(-2.5, 8.0, HL_BINS + 1))
+        edges = torch.linspace(-2.5, 8.0, HL_BINS + 1)
+        self.register_buffer('hl_edges', edges)
+        self.register_buffer('hl_centers', 0.5 * (edges[:-1] + edges[1:]))
+        self.register_buffer('hl_beta', torch.zeros(()))
         self.combat_outcome = mlp(2 * d, 2 * d, 2)
         self.priv_draw = nn.Linear(d, d)
         self.priv_move = nn.Embedding(len(N.CRITIC_MOVE_NAMES), d, padding_idx=0)
         self.priv_move_slot = nn.Embedding(N.CRITIC_INPUT_LAYOUT[1], d)
         self.priv_move_out = nn.Linear(d, d, bias=False)
-        _, _, encounters, events, relics = N.CRITIC_INPUT_LAYOUT
-        self.future_offsets = (0, len(N.ENCOUNTER_NAMES), len(N.ENCOUNTER_NAMES) + len(N.EVENT_NAMES))
-        self.future_content_id = nn.Embedding(self.future_offsets[2] + len(N.RELIC_NAMES) + 1, 64, padding_idx=0)
-        self.future_content_slot = nn.Embedding(encounters + 3 + relics, 32)
-        slots = torch.cat((torch.arange(encounters), encounters + torch.arange(3).repeat_interleave(events // 3),
-                           encounters + 3 + torch.arange(relics)))
-        self.register_buffer('future_slots', slots, persistent=False)
+
+        # Compact upcoming future content: 6 normal + 4 elite + 2 boss encounters + front 5 of each of 5 relic pools.
+        self.relic_pool_w = len(N.RELIC_NAMES)
+        self.future_enc_offset = 0
+        self.future_relic_offset = len(N.ENCOUNTER_NAMES)
+        n_future_slots = 12 + 5 * RELIC_LOOKAHEAD
+        self.future_content_id = nn.Embedding(self.future_relic_offset + self.relic_pool_w + 1, 64, padding_idx=0)
+        self.future_content_slot = nn.Embedding(n_future_slots, 32)
+        self.register_buffer('future_slots', torch.arange(n_future_slots), persistent=False)
         self.future_content = mlp(96, d, d)
         nn.init.zeros_(self.priv_move_out.weight)
         nn.init.zeros_(self.future_content[-1].weight)
         nn.init.zeros_(self.future_content[-1].bias)
 
         self.future_readout = None
-        if character == 'ironclad':
+        self.future_score = None
+        if future_head:
             self.future_readout = mlp(4 * d, d // 2, 5)
             self.future_score = mlp(5, 32, 1)
             self.register_buffer('future_target_std', torch.ones(5))
             nn.init.zeros_(self.future_score[-1].weight)
             nn.init.zeros_(self.future_score[-1].bias)
-        self.recycle = character == 'ironclad'
+        self.recycle = bool(recycle)
         if self.recycle:
             self.recycle_source = nn.Linear(6, d)
             self.recycle_target = nn.Linear(6, d)
             self.recycle_candidate = nn.Linear(6, d)
             self.recycle_pool = nn.Linear(4, d)
-            for layer in (self.recycle_source, self.recycle_target, self.recycle_candidate, self.recycle_pool):
-                nn.init.zeros_(layer.weight)
-                nn.init.zeros_(layer.bias)
+            for layer_rcy in (self.recycle_source, self.recycle_target, self.recycle_candidate, self.recycle_pool):
+                nn.init.zeros_(layer_rcy.weight)
+                nn.init.zeros_(layer_rcy.bias)
+        self._use_packed = hasattr(torch.nested, 'nested_tensor_from_jagged')
+
+    def future_head_params(self):
+        if self.future_readout is None:
+            return []
+        return list(self.future_readout.parameters()) + list(self.future_score.parameters())
+
+    def own_clip_groups(self):
+        """Auxiliary head parameter groups clipped independently from policy/trunk (AlphaDefect head_own_clip)."""
+        groups = [
+            list(self.combat_hl.parameters()) + list(self.macro_hl.parameters()),
+            list(self.combat_outcome.parameters()),
+        ]
+        fh = self.future_head_params()
+        if fh:
+            groups.append(fh)
+        return groups
 
     def pool(self, x, valid, kind):
+        mean = self._pool_mean(x, valid)
         count = valid.sum(1, keepdim=True).float().log1p()
-        return masked_mean(x + self.pool_item(x), valid) + self.type_embedding[kind] + count * self.pool_count[kind - 7]
+        return mean + self.type_embedding[kind] + count.to(mean.dtype) * self.pool_count[kind - 7]
 
     def creature_embeddings(self, player, extra, cls, monsters):
         p = player[..., N.N_PLAYER_BASE:]
@@ -104,12 +133,16 @@ class AlphaDefectPolicy(EntityPolicy):
         owner = torch.where(is_player, 0, 1 + mob_stat // m.size(2))
         dest = row * (m.size(1) + 1) + owner
         attached = power.new_zeros(player.size(0) * (m.size(1) + 1), d)
-        attached = attached.index_add(0, dest, power + self.bind_power(power)).reshape(player.size(0), -1, d)
+        attached = attached.index_add(0, dest, power + self.bind_power(power).to(power.dtype)).reshape(player.size(0), -1, d)
         player_x = self.player_numbers(scaled(torch.cat((player[..., :N.N_PLAYER_BASE], extra), dim=1)))
         player_x = player_x + self.stance(cls[:, 1].long()) + attached[:, 0]
-        enemy = self.monster_id(monsters[..., 0].long()) + self.monster_numbers(scaled(monsters[..., 1:7]))
+        mob_nums = torch.cat((monsters[..., 1:7], monsters[..., 11:12]), dim=-1)
+        enemy = (self.monster_id(monsters[..., 0].long())
+                 + self.monster_numbers(scaled(mob_nums))
+                 + self.monster_prev_move(monsters[..., 10].long()))
         move = self.intent(monsters[..., 7].long()) + self.intent_numbers(scaled(monsters[..., 8:10]))
-        return player_x, enemy + attached[:, 1:] + self.bind_move(move)
+        # Residual connection preserves current enemy intent/damage from step 0 while bind_move learns refinements.
+        return player_x, enemy + attached[:, 1:] + move + self.bind_move(move).to(move.dtype)
 
     def map_records(self, nodes, map_valid, screen):
         rows, cols = torch.meshgrid(torch.arange(15, device=nodes.device),
@@ -129,11 +162,41 @@ class AlphaDefectPolicy(EntityPolicy):
         decision = screen + self.decision_mode(mode) + self.decision_task(scaled(block(obs, 'global')[:, 0, 26:29]))
         return tokens, valid, battle, decision, offsets, targets, potion_ids
 
+    def _attend_packed(self, tokens, valid, decision):
+        """Variable-length packed self-attention over valid tokens only (AlphaDefect _attend_packed)."""
+        B, W, d = tokens.shape
+        lengths = valid.sum(1)
+        offsets = torch.zeros(B + 1, dtype=torch.long, device=tokens.device)
+        offsets[1:] = torch.cumsum(lengths, 0)
+        rows, cols = valid.nonzero(as_tuple=True)
+        x = tokens[rows, cols]
+        H = self.heads
+        dh = d // H
+        T = x.size(0)
+        for layer in self.encoder.layers:
+            h = layer.norm1(x)
+            qkv = F.linear(h, layer.self_attn.in_proj_weight, layer.self_attn.in_proj_bias).view(T, 3, H, dh).permute(1, 0, 2, 3).contiguous()
+            q, k, v = (torch.nested.nested_tensor_from_jagged(qkv[j], offsets).transpose(1, 2) for j in range(3))
+            o = F.scaled_dot_product_attention(q, k, v).transpose(1, 2).values().reshape(T, d)
+            x = x + layer.self_attn.out_proj(o)
+            x = x + layer.linear2(F.relu(layer.linear1(layer.norm2(x))))
+        x = self.encoder.norm(x)
+        state = x.new_zeros(B, d).index_add(0, rows, x) / lengths[:, None].clamp_min(1).to(x.dtype)
+        state = state + decision.to(state.dtype)
+        full = x.new_zeros(B, W, d)
+        full[rows, cols] = x
+        return full, state
+
     def _context(self, tokens, valid, decision):
-        # Strip columns padded in the entire batch, then restore reference indices.
+        if self._use_packed:
+            try:
+                return self._attend_packed(tokens, valid, decision)
+            except RuntimeError:
+                self._use_packed = False
+        # Fallback: strip columns padded in the entire batch, then restore reference indices.
         keep = valid.any(0)
         ctx = self.encoder(tokens[:, keep], src_key_padding_mask=~valid[:, keep])
-        state = masked_mean(ctx, valid[:, keep]) + decision
+        state = masked_mean(ctx, valid[:, keep]) + decision.to(ctx.dtype)
         full = ctx.new_zeros(tokens.shape)
         full[:, keep] = ctx
         return full, state
@@ -160,7 +223,8 @@ class AlphaDefectPolicy(EntityPolicy):
 
         q = choices[row, qidx]
         k, cid = q[:, 0].long(), q[:, 1].long()
-        card, relic, potion = k == CHOICE['CARD'], k == CHOICE['RELIC'], k == CHOICE['POTION']
+        card = (k == CHOICE['CARD']) | (k == CHOICE['MATCH_CARD'])
+        relic, potion = k == CHOICE['RELIC'], k == CHOICE['POTION']
         relic_offset, pot_offset = len(N.CARD_IDS) + 1, len(N.CARD_IDS) + len(N.RELIC_NAMES) + 1
         option_id = torch.where(card, cid, 0)
         option_id = torch.where(relic, cid + relic_offset, option_id)
@@ -189,26 +253,25 @@ class AlphaDefectPolicy(EntityPolicy):
             additions = tokens.new_zeros(n * width, d)
             for indices, project in ((a, self.recycle_source), (b, self.recycle_target)):
                 ids = row * width + indices.clamp_min(0)
-                additions = additions.index_add(0, ids, project(fc) * indices.ge(0).unsqueeze(1))
+                additions = additions.index_add(0, ids, project(fc).to(tokens.dtype) * indices.ge(0).unsqueeze(1))
             tokens = tokens + additions.reshape_as(tokens)
-            tokens = torch.cat((tokens[:, :-5], tokens[:, -5:] + self.recycle_pool(fs)[:, None]), dim=1)
-            act = act + self.recycle_candidate(fc)
+            tokens = torch.cat((tokens[:, :-5], tokens[:, -5:] + self.recycle_pool(fs).to(tokens.dtype)[:, None]), dim=1)
+            act = act + self.recycle_candidate(fc).to(act.dtype)
         ctx, state = self._context(tokens, valid, decision)
-        ha, hb = (torch.where(ref[:, None] >= 0, ctx[row, ref.clamp_min(0)], self.no_reference) for ref in (a, b))
-        z = torch.cat((ha, hb, act, state[row]), dim=1)
+        ha, hb = (torch.where(ref[:, None] >= 0, ctx[row, ref.clamp_min(0)], self.no_reference.to(ctx.dtype)) for ref in (a, b))
+        z = torch.cat((ha, hb, act.to(ctx.dtype), state[row]), dim=1)
         combat = battle[row]
         scores = torch.where(combat, self.combat_actor(z).squeeze(-1), self.macro_actor(z).squeeze(-1))
         future = None
         if self.future_readout is not None:
             future = self.future_readout(z)
-            correction = self.future_score(future.detach()).squeeze(-1)
-            scores = scores + torch.where(combat, correction, 0.0)
-        return state.new_zeros(mask.shape).index_put((row, action), scores), state, future
+            correction = self.future_score(future.detach()).squeeze(-1).to(scores.dtype)
+            scores = scores + torch.where(combat, correction, torch.zeros_like(correction))
+        return state.new_zeros(mask.shape, dtype=scores.dtype).index_put((row, action), scores), state, future
 
     @staticmethod
     def _policy_feedback(logits, mask, candidates):
         row, action = candidates[:2]
-        # Terminal states have no candidates. Use one dummy entry for the reductions.
         safe = mask.clone()
         safe[:, 0] |= ~mask.any(1)
         scores = logits.float().masked_fill(~safe, -torch.inf)
@@ -227,31 +290,35 @@ class AlphaDefectPolicy(EntityPolicy):
         if privileged is None:
             summary = self.priv_draw(torch.zeros_like(state))
         else:
-            draw, moves, encounters, events, relics = privileged.split(N.CRITIC_INPUT_LAYOUT, dim=1)
+            draw, moves, encounters, _events, relics = privileged.split(N.CRITIC_INPUT_LAYOUT, dim=1)
             draw = draw.reshape(draw.size(0), -1, 2).long()
             ids, upgrades = draw.unbind(-1)
             present = ids.ne(0)
             rank = torch.arange(ids.size(1), device=ids.device)
             weights = (-4 * rank / present.sum(1, keepdim=True).clamp_min(1)).exp() * present
-            pooled = (self.cards(ids, upgrades) * weights[..., None]).sum(1)
-            summary = self.priv_draw(pooled / weights.sum(1, keepdim=True).clamp_min(1))
+            pooled = (self.cards(ids, upgrades) * weights[..., None].to(state.dtype)).sum(1)
+            summary = self.priv_draw(pooled / weights.sum(1, keepdim=True).clamp_min(1).to(state.dtype))
             moves = moves.long()
             move = self.priv_move(moves)
             slots = self.priv_move_slot.weight
             owners = self.monster_id(block(obs, 'monsters')[..., 0].long())
-            # Bind each move to its owner before pooling. An additive slot alone
-            # cancels out when two enemies swap moves.
             move_records = move + slots + move * (owners + slots).tanh()
             summary = summary + self.priv_move_out(masked_mean(move_records, moves.ne(0)))
-            ids = torch.cat((encounters, events, relics), dim=1)
-            row, slot = ids.nonzero(as_tuple=True)
-            kind = (slot >= encounters.size(1)).long() + (slot >= encounters.size(1) + events.size(1)).long()
-            offsets = slot.new_tensor(self.future_offsets)
-            content = self.future_content(torch.cat((self.future_content_id(ids[row, slot].long() + offsets[kind]),
-                                                     self.future_content_slot(self.future_slots[slot])), dim=1))
+
+            # Focus privileged future_content on immediate upcoming encounters & front relics of each pool.
+            up_enc = torch.cat((encounters[:, :6], encounters[:, 16:20], encounters[:, 26:28]), dim=1)
+            relic_pools = relics.reshape(relics.size(0), 5, self.relic_pool_w)[:, :, :RELIC_LOOKAHEAD].reshape(relics.size(0), -1)
+            fut_ids = torch.cat((up_enc, relic_pools), dim=1)
+            row, slot = fut_ids.nonzero(as_tuple=True)
+            is_relic = slot >= 12
+            offset = torch.where(is_relic, self.future_relic_offset, self.future_enc_offset)
+            content = self.future_content(torch.cat((
+                self.future_content_id(fut_ids[row, slot].long() + offset),
+                self.future_content_slot(self.future_slots[slot]),
+            ), dim=1))
             totals = content.new_zeros(state.shape).index_add(0, row, content)
-            summary = summary + totals / ids.ne(0).sum(1, keepdim=True).clamp_min(1)
-        return torch.cat((state, summary), dim=1)
+            summary = summary + (totals / fut_ids.ne(0).sum(1, keepdim=True).clamp_min(1).to(totals.dtype)).to(summary.dtype)
+        return torch.cat((state, summary.to(state.dtype)), dim=1)
 
     def _value(self, value_input, battle, practice):
         value = torch.where(battle, self.combat_value(value_input).squeeze(-1),
@@ -274,10 +341,18 @@ class AlphaDefectPolicy(EntityPolicy):
         value_input = self._value_input(state, obs, privileged)
         value = self._value(value_input, battle, practice)
         if training_heads:
-            detached = value_input.detach()
-            hl = torch.where(battle[:, None], self.combat_hl(detached), self.macro_hl(detached))
-            return logits, value, hl, self.combat_outcome(value_input), future, candidates[:2]
+            hl_in = value_input.detach() if self.hl_detach else value_input
+            hl = torch.where(battle[:, None], self.combat_hl(hl_in), self.macro_hl(hl_in))
+            v_scalar = value
+            if float(self.hl_beta) > 0:
+                v_hl = hl.float().softmax(-1) @ self.hl_centers
+                value = value + self.hl_beta.to(value.dtype) * (v_hl.to(value.dtype) - value)
+            return logits, value, v_scalar, hl, self.combat_outcome(value_input), future, candidates[:2]
         return logits, value
 
-    def value(self, obs, practice=None, *, mask, previews=None, privileged=None):
-        return self(obs, mask, previews, practice, privileged)[1]
+    def value(self, obs, practice=None, *, mask=None, previews=None, privileged=None):
+        """Fast value-only forward: skips candidate scoring and recycle."""
+        tokens, valid, battle, decision = self._public_records(obs, practice)[:4]
+        _, state = self._context(tokens, valid, decision)
+        value_input = self._value_input(state, obs, privileged)
+        return self._value(value_input, battle, practice)

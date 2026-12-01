@@ -17,15 +17,16 @@ CHOICE = dict(zip(N.CHOICE_KINDS, range(len(N.CHOICE_KINDS))))
 SCREEN = dict(zip(N.SCREEN_NAMES, range(len(N.SCREEN_NAMES))))
 BATTLE_COL = LAYOUT['global'][0] + 7
 SCREEN_COL = LAYOUT['global'][0] + 6
-ACTION_PREVIEW_W = 5
+ACTION_PREVIEW_W = 11
 
 
 def env_signature():
-    if N.OBS_VERSION != 4 or N.N_ACTIONS != 146:
-        raise RuntimeError("Rebuild slaythespire_env for OBS_VERSION=4 and N_ACTIONS=146")
+    if N.OBS_VERSION != 5 or N.N_ACTIONS != 146:
+        raise RuntimeError("Rebuild slaythespire_env for OBS_VERSION=5 and N_ACTIONS=146")
     vocab = [N.CARD_IDS, N.MONSTER_NAMES, N.POTION_NAMES, N.RELIC_NAMES, N.ROOM_NAMES,
              N.EVENT_NAMES, N.ENCOUNTER_NAMES, N.INTENT_NAMES, N.SCREEN_NAMES, N.CHOICE_KINDS,
-             N.PLAYER_STATUS_NAMES, N.MONSTER_STATUS_NAMES, N.CHARACTERS, N.STANCE_NAMES, N.ORB_NAMES]
+             N.PLAYER_STATUS_NAMES, N.MONSTER_STATUS_NAMES, N.CHARACTERS, N.STANCE_NAMES, N.ORB_NAMES,
+             N.CRITIC_MOVE_NAMES]
     schema = [N.OBS_VERSION, N.N_ACTIONS, LAYOUT, vocab]
     return hashlib.sha256(json.dumps(schema, sort_keys=True).encode()).hexdigest()
 
@@ -71,7 +72,8 @@ def masked_mean(x, valid):
 
 def distribution(logits, mask):
     # Call only on actionable observations. Value-only calls can use terminal frames.
-    return torch.distributions.Categorical(logits=logits.masked_fill(~mask.bool(), -torch.inf))
+    return torch.distributions.Categorical(logits=logits.float().masked_fill(~mask.bool(), -torch.inf),
+                                           validate_args=False)
 
 
 class FlatPolicy(nn.Module):
@@ -112,13 +114,14 @@ class EntityPolicy(nn.Module):
                  practice_mode_embedding=False):
         super().__init__()
         env_signature()
-        if action_preview and (getattr(N, 'ACTION_PREVIEW_VERSION', None) != 1
+        if action_preview and (getattr(N, 'ACTION_PREVIEW_VERSION', None) != 2
                                or getattr(N, 'ACTION_PREVIEW_W', None) != ACTION_PREVIEW_W):
-            raise RuntimeError('--action-preview requires rebuilding the updated slaythespire_env')
+            raise RuntimeError('--action-preview requires rebuilding the updated slaythespire_env (ACTION_PREVIEW_VERSION=2)')
         self.card_id = nn.Embedding(len(N.CARD_NAMES) + 1, d, padding_idx=0)
         self.upgrade = nn.Embedding(2, d)
         self.monster_id = nn.Embedding(len(N.MONSTER_NAMES) + 1, d, padding_idx=0)
         self.intent = nn.Embedding(len(N.INTENT_NAMES) + 1, d, padding_idx=0)
+        self.monster_prev_move = nn.Embedding(len(N.CRITIC_MOVE_NAMES), d, padding_idx=0)
         self.potion_id = nn.Embedding(len(N.POTION_NAMES) + 1, d, padding_idx=0)
         self.relic_id = nn.Embedding(len(N.RELIC_NAMES) + 1, d, padding_idx=0)
         self.event_id = nn.Embedding(len(N.EVENT_NAMES) + 1, d, padding_idx=0)
@@ -134,7 +137,7 @@ class EntityPolicy(nn.Module):
         self.type_embedding = nn.Parameter(torch.zeros(13, d))
         self.global_numbers = nn.Linear(20, d)
         self.player_numbers = nn.Linear(LAYOUT['player'][2] + 2 + LAYOUT['class'][2] - N.CLASS_DEFECT, d)
-        self.monster_numbers = nn.Linear(LAYOUT['monsters'][2] - 2, d)
+        self.monster_numbers = nn.Linear(LAYOUT['monsters'][2] - 3, d)
         self.hand_numbers = nn.Linear(LAYOUT['hand'][2] - 1, d)
         self.pile_card_numbers = nn.Linear(1, d, bias=False)
         self.relic_counter = nn.Linear(1, d)
@@ -177,25 +180,49 @@ class EntityPolicy(nn.Module):
         proj = nn.Linear(facts.shape[-1], self.card_id.embedding_dim, bias=False)
         nn.init.zeros_(proj.weight)
         setattr(self, f'{name}_prior', proj)
+        if not hasattr(self, '_content_cache'):
+            self._content_cache = {}
+
+    def _project_content(self, name):
+        """Project the static lookup table once per forward (and cache under no_grad)."""
+        proj = getattr(self, f'{name}_prior')
+        facts = getattr(self, f'{name}_facts')
+        w = proj.weight
+        if torch.is_grad_enabled():
+            return proj(facts.to(w.dtype))
+        key = (w.data_ptr(), w._version, w.dtype, w.device)
+        cached = self._content_cache.get(name)
+        if cached is None or cached[0] != key:
+            table = proj(facts.to(w.dtype))
+            self._content_cache[name] = (key, table)
+            return table
+        return cached[1]
 
     def cards(self, ids, up):
         x = self.card_id(ids) + self.upgrade(up)
         if self.content_prior:
-            x = x + self.card_prior(self.card_facts[up, ids])
+            x = x + self._project_content('card')[up, ids].to(x.dtype)
         return x
 
     def potions(self, ids):
         x = self.potion_id(ids)
-        return x + self.potion_prior(self.potion_facts[ids]) if self.content_prior else x
+        return x + self._project_content('potion')[ids].to(x.dtype) if self.content_prior else x
 
     def relics(self, ids):
         x = self.relic_id(ids)
-        return x + self.relic_prior(self.relic_facts[ids]) if self.content_prior else x
+        return x + self._project_content('relic')[ids].to(x.dtype) if self.content_prior else x
+
+    def _pool_mean(self, x, valid):
+        row, col = valid.nonzero(as_tuple=True)
+        vx = x[row, col]
+        vx = vx + self.pool_item(vx).to(vx.dtype)
+        summed = x.new_zeros(x.size(0), x.size(2)).index_add(0, row, vx)
+        return summed / valid.sum(1, keepdim=True).clamp_min(1).to(x.dtype)
 
     def pool(self, x, valid, kind):
-        x = masked_mean(x + self.pool_item(x), valid)
+        mean = self._pool_mean(x, valid)
         count = valid.sum(1, keepdim=True).float().log1p()
-        return x + self.pool_count(count) + self.type_embedding[kind]
+        return mean + self.pool_count(count) + self.type_embedding[kind]
 
     def choice_encoding(self, q, screen, battle, g, nodes, pos):
         kinds = q[..., 0].long()
@@ -230,8 +257,11 @@ class EntityPolicy(nn.Module):
 
     def creature_embeddings(self, player, extra, cls, monsters):
         player_x = self.player_numbers(scaled(torch.cat((player, extra), dim=1)))
-        enemy = self.monster_id(monsters[..., 0].long()) + self.intent(monsters[..., 7].long())
-        enemy = enemy + self.monster_numbers(scaled(torch.cat((monsters[..., 1:7], monsters[..., 8:]), dim=-1)))
+        enemy = (self.monster_id(monsters[..., 0].long())
+                 + self.intent(monsters[..., 7].long())
+                 + self.monster_prev_move(monsters[..., 10].long()))
+        enemy = enemy + self.monster_numbers(
+            scaled(torch.cat((monsters[..., 1:7], monsters[..., 8:10], monsters[..., 11:]), dim=-1)))
         return player_x + self.stance(cls[:, 1].long()), enemy
 
     def map_records(self, nodes, map_valid, screen):
@@ -347,7 +377,7 @@ class EntityPolicy(nn.Module):
 
 
 def build_model(model, d, layers, heads, content_prior, action_preview=False, practice_mode_embedding=False,
-                character='ironclad'):
+                character='ironclad', recycle=False, future_head=True, hl_detach=False):
     if model == 'mlp':
         return FlatPolicy(hidden=2 * d)
     if model == 'entity':
@@ -355,5 +385,6 @@ def build_model(model, d, layers, heads, content_prior, action_preview=False, pr
                             action_preview=action_preview, practice_mode_embedding=practice_mode_embedding)
     if model == 'alphadefect':
         from .paper_model import AlphaDefectPolicy
-        return AlphaDefectPolicy(d, layers, heads, content_prior, action_preview, character)
+        return AlphaDefectPolicy(d, layers, heads, content_prior, action_preview, character,
+                                 recycle=recycle, future_head=future_head, hl_detach=hl_detach)
     raise ValueError(f'Unknown model {model!r}')

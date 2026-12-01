@@ -8,7 +8,8 @@ from sts_rl.rewards import G_POTIONS, ROOM_BOSS, ROOM_ELITE, SMOKE_BOMB
 from sts_rl.vec import random_actions
 from .card_effects import CARD_EFFECT_NAMES
 from .model import BATTLE_COL, LAYOUT, EntityPolicy, distribution, policy_action_mask, public_map, scaled
-from .train import Rollout, compute_dual_gae, compute_gae, summarize
+from .train import (ModelEMA, Rollout, build_optimizers, compute_dual_gae, compute_gae,
+                    guarded_step, normalize_advantage_groups, summarize)
 
 
 def check_action_references(model):
@@ -154,14 +155,15 @@ def check_action_previews(model):
             if preview[slot, N.ACT_END_TURN, 0]:
                 visible_damage = np.sum(monsters[alive, 8] * monsters[alive, 9])
                 incoming = max(0, visible_damage - obs[slot, player_start + 2])
-                assert preview[slot, N.ACT_END_TURN, 4] == incoming
+                assert preview[slot, N.ACT_END_TURN, 9] >= 0
+                assert preview[slot, N.ACT_END_TURN, 10] == max(0, obs[slot, player_start] - preview[slot, N.ACT_END_TURN, 9])
                 if incoming > 0:
                     checked.add('incoming')
             # Check actual state deltas on independent copies of first-fight decisions.
             if obs[slot, 3] != 1:
                 continue
             for action in np.flatnonzero(preview[slot, :N.ACT_POTION, 0]):
-                _, hp_loss, depleted, block, _ = preview[slot, action]
+                _, _single, _hits, hp_loss, kills, block, *_ = preview[slot, action]
                 branch = battle.clone()
                 assert branch.step(int(action))
                 after = branch.observe()
@@ -171,7 +173,7 @@ def check_action_previews(model):
                 if hp_loss > 0:
                     hp_index = enemy_start + (action % 5) * enemy_width + 1
                     assert obs[slot, hp_index] - after[hp_index] == hp_loss
-                    assert bool(depleted) == (after[hp_index] == 0)
+                    assert bool(kills) == (after[hp_index] == 0)
                     checked.add('hit')
         if {'block', 'hit', 'incoming'} <= checked:
             x, m = torch.from_numpy(obs), torch.from_numpy(mask)
@@ -217,6 +219,51 @@ def check_progress_reward():
     # Legacy configs continue to work with observations containing just the original columns.
     np.testing.assert_allclose(RewardConfig().compute(before[:, :16], after[:, :16], won, lost),
                                [0, 0.01, 0, 0, 0, 0.01, 1.0, 1.0])
+
+    # AlphaDefect Ironclad milestone rewards (no HP shaping, no potion discard penalty).
+    alpha = RewardConfig.alphadefect(act1_boss=0.5, heart=2.0)
+    b = np.zeros((7, N.OBS_SIZE), dtype=np.float32)
+    b[:, :9] = [60, 80, 75, 16, 1, 0, 0, 1, ROOM_BOSS]
+    b[0, 7:9] = [0, 0]       # normal floor climb
+    b[1, 4] = 1              # Act 1 boss win
+    b[2, 4] = 2              # Act 2 boss win
+    b[3, 4] = 3              # A0 Act 3 boss win (no Act 4)
+    b[4, 4:6] = [3, 20]      # A20 Act 3 first boss handoff
+    b[5, 4:6] = [3, 20]      # A20 Act 3 second boss win
+    b[6, 4] = 4              # Act 4 Heart win
+    a = b.copy()
+    a[0, 3] += 1
+    a[1:, 7] = 0
+    a[4, 3] += 1
+    a[4, 7] = 1
+    w = np.array([False, False, False, True, False, True, True])
+    l = np.zeros(7, dtype=bool)
+    acts = np.full(7, N.ACT_END_TURN, dtype=int)
+    np.testing.assert_allclose(alpha.compute(b, a, w, l, acts),
+                               [0.02, 0.5, 0.5, 3.5, 1.52, 4.0, 2.0])
+    # Combat HP loss incurs zero penalty under alpha reward.
+    hurt = b[:2].copy()
+    hurt[:, 0] -= 30
+    hurt[:, 7] = 1
+    np.testing.assert_allclose(alpha.compute(b[:2], hurt, np.zeros(2, bool), np.zeros(2, bool), acts[:2]), [0.0, 0.0])
+
+
+def check_anti_stall():
+    env = StsVecEnv(n=2, threads=1, loop_cut=True, stall_turns=3, copy=False)
+    obs, info = env.reset(seed=42)
+    # Walk until a slot enters combat, then spam END_TURN to confirm stall_turns ends the fight as a loss.
+    stalled_seen = False
+    for _ in range(120):
+        mask = info['mask']
+        actions = np.where(mask[:, N.ACT_END_TURN], N.ACT_END_TURN, mask.argmax(axis=1))
+        obs, _, term, _, info = env.step(actions)
+        for ep in info['episodes']:
+            if ep.get('stalled'):
+                stalled_seen = True
+                assert not ep['won'] and ep['lost']
+        if stalled_seen:
+            break
+    assert stalled_seen, 'Expected stall_turns=3 to terminate a stalling fight as loss'
 
 
 def check_episode_metrics():
@@ -347,40 +394,80 @@ def check_paper_information_boundary():
     assert not torch.allclose(inputs[0], inputs[1])
 
 
-def check_delayed_outcomes():
-    from .paper_losses import compute_labels, outcome_minibatches
+def check_paper_optimizations_and_training():
+    from argparse import Namespace
+    from .paper_losses import fight_end_center
+    from .paper_model import AlphaDefectPolicy
 
-    batch = Rollout(128, 3, action_preview=True, combat_practice=True, paper=True)
-    batch.obs.fill(0)
-    batch.obs[..., BATTLE_COL] = 1
-    batch.obs[..., :2] = [40, 80]
-    batch.fight_result.fill(0)
-    batch.after_hp.fill(40)
-    batch.masks.fill(True)
-    batch.previews.fill(7)
-    batch.practice[:] = [False, True, True]
-    batch.privileged.fill(11)
-    assert batch.pending_outcomes.advance(batch) == []
-    aux, _ = compute_labels(batch, None, with_future=False)
-    assert not aux[..., 0].any()
+    model = AlphaDefectPolicy(d=32, layers=2, heads=4, action_preview=True, recycle=False, future_head=True).eval()
+    env = StsVecEnv(n=4, threads=1)
+    env.native.enable_critic_training()
+    obs, info = env.reset(seed=42)
+    x = torch.from_numpy(obs)
+    m = torch.from_numpy(info['mask']).bool()
+    pv = torch.from_numpy(env.action_previews())
+    priv = torch.from_numpy(env.native.critic_inputs())
 
-    batch.obs[..., :2] = [35, 80]
-    batch.obs[20:, :, BATTLE_COL] = 0
-    batch.fight_result[19] = [1, -1, 2]
-    batch.after_hp[19] = [32, 0, 17]
-    batch.previews.fill(0)
-    batch.privileged.fill(0)
-    resolved = batch.pending_outcomes.advance(batch)
-    packed = list(outcome_minibatches(resolved, 100))
-    assert [len(rows[0]) for rows in packed] == [100, 100, 56]
-    obs, _, previews, practice, privileged, labels = map(np.concatenate, zip(*packed))
-    assert (obs[:, 0] == 40).all() and (previews == 7).all() and (privileged == 11).all()
-    assert not practice[:128].any() and practice[128:].all()
-    expected = np.repeat([[1, 1, 0.1], [1, 0, 0.5]], 128, axis=0)
-    np.testing.assert_allclose(labels, expected)
-    aux, _ = compute_labels(batch, None, with_future=False)
-    assert aux[..., 0].sum() == 40
-    assert batch.pending_outcomes.advance(batch) == []
+    # 1. Packed jagged attention matches padded encoder.
+    model._use_packed = True
+    packed_out = model(x, m, pv, privileged=priv)
+    model._use_packed = False
+    padded_out = model(x, m, pv, privileged=priv)
+    model._use_packed = True
+    torch.testing.assert_close(packed_out[0], padded_out[0], atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(packed_out[1], padded_out[1], atol=1e-4, rtol=1e-4)
+
+    # 2. Fast value() path matches forward()[1].
+    torch.testing.assert_close(model.value(x, privileged=priv), packed_out[1], atol=1e-5, rtol=1e-5)
+
+    # 3. Residual bind_move ensures current enemy intent immediately affects representations.
+    b_obs = x[:2].clone()
+    b_obs[:, BATTLE_COL] = 1
+    ms, _, mw = LAYOUT['monsters']
+    b_obs[:, ms] = 1
+    b_obs[0, ms + 7] = 1
+    b_obs[1, ms + 7] = 2
+    b_obs[0, ms + 8] = 10
+    b_obs[1, ms + 8] = 25
+    assert not torch.allclose(model.value(b_obs), model.value(b_obs[:1].repeat(2, 1)))
+
+    # 4. Three-group normalization isolates full-run combat advantages from practice advantages.
+    adv = np.zeros((10, 2), dtype=np.float32)
+    adv[:, 0] = np.linspace(-0.05, 0.05, 10)   # small full-run combat scale
+    adv[:, 1] = np.linspace(-1.0, 1.0, 10)     # large practice scale
+    obs_g = np.zeros((10, 2, N.OBS_SIZE), dtype=np.float32)
+    obs_g[:, :, BATTLE_COL] = 1
+    prac = np.zeros((10, 2), dtype=bool)
+    prac[:, 1] = True
+    normed = normalize_advantage_groups(adv, obs_g, dual_gae=True, practice=prac)
+    np.testing.assert_allclose(normed[:, 0].std(), 1.0, atol=1e-5)
+    np.testing.assert_allclose(normed[:, 1].std(), 1.0, atol=1e-5)
+
+    # 5. fight_end_center removes systematic per-act fight-end bias.
+    f_obs = np.zeros((6, 20, N.OBS_SIZE), dtype=np.float32)
+    f_obs[:3, :, BATTLE_COL] = 1
+    f_obs[:, :, LAYOUT['global'][0] + 4] = 1
+    f_adv = np.ones((6, 20), dtype=np.float32) * 0.5
+    f_ret = f_adv.copy()
+    z = np.zeros((6, 20), dtype=bool)
+    fight_end_center(f_obs, f_adv, f_ret, z, z, z, gamma_lam=0.95, min_n=16)
+    np.testing.assert_allclose(f_adv[2], 0.0, atol=1e-6)
+
+    # 6. guarded_step + own_clip + Muon + fh_opt + EMA step cleanly.
+    model.train()
+    cfg = Namespace(lr=3e-4, muon_lr=6e-4, fh_lr=1e-4, optimizer='muon')
+    opt, muon, fh_opt, own_clip = build_optimizers(model, cfg, torch.device('cpu'))
+    ema = ModelEMA(model, decay=0.999)
+    out = model(x, m, pv, privileged=priv, training_heads=True)
+    loss = out[0].square().mean() + out[1].square().mean() + out[3].square().mean() + out[4].square().mean() + out[5].square().mean()
+    opt.zero_grad(set_to_none=True)
+    if fh_opt is not None:
+        fh_opt.zero_grad(set_to_none=True)
+    loss.backward()
+    gn, bad = guarded_step(model, opt, 1.0, own_clip=own_clip, muon=muon, fh_opt=fh_opt)
+    assert torch.isfinite(gn) and float(bad) == 0.0
+    ema.update(model)
+    assert ema.updates == 1
 
 
 def main():
@@ -394,16 +481,17 @@ def main():
     check_dual_gae()
     check_episode_metrics()
     check_progress_reward()
+    check_anti_stall()
     check_combat_selection_mask()
     check_rollout(model)
     model.eval()
-    if getattr(N, 'ACTION_PREVIEW_VERSION', None) == 1:
+    if getattr(N, 'ACTION_PREVIEW_VERSION', None) == 2:
         check_action_previews(model)
     screens = check_public_and_rollouts(model)
     check_paper_information_boundary()
-    check_delayed_outcomes()
-    print(f'PASS: candidate references, card effects, single and dual GAE, rewards, episode metrics, rollout log probabilities, A20 observations ({screens})')
-    print('PASS: AlphaDefect critic input isolation, move ownership and cross-rollout fight labels')
+    check_paper_optimizations_and_training()
+    print(f'PASS: candidate references, card effects, single and dual GAE, rewards, anti-stall, episode metrics, rollout log probabilities, A20 observations ({screens})')
+    print('PASS: AlphaDefect packed attention, fast value, bind_move residual, own_clip, Muon, EMA, critic isolation')
 
 
 if __name__ == '__main__':

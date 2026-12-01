@@ -1,4 +1,4 @@
-"""Learner targets for AlphaDefect's value and combat readouts."""
+"""Learner targets for AlphaDefect's value, fight-end centering, and combat readouts."""
 
 import numpy as np
 import torch
@@ -11,6 +11,8 @@ from .paper_model import FUTURE_HORIZON
 
 
 SMOKE_BOMB = N.POTION_NAMES.index('Smoke Bomb') + 1
+ACT_COL = LAYOUT['global'][0] + 4
+FLOOR_COL = LAYOUT['global'][0] + 3
 
 
 def enemy_fraction(obs):
@@ -27,7 +29,7 @@ def record_combat_step(batch, t, obs, final_obs, won):
     ended = batch.term[t] | batch.trunc[t]
     after = np.where(ended[:, None], final_obs, obs)
     battle = prev[:, BATTLE_COL] != 0
-    left = battle & ((after[:, BATTLE_COL] == 0) | ended | (after[:, 3] != prev[:, 3]))
+    left = battle & ((after[:, BATTLE_COL] == 0) | ended | (after[:, FLOOR_COL] != prev[:, FLOOR_COL]))
     lost = batch.term[t] & ~won.astype(bool)
     action = batch.actions[t]
     potion = (action >= N.ACT_POTION) & (action < N.ACT_DISCARD)
@@ -46,47 +48,44 @@ def outcome_labels(obs, result, after_hp):
     return np.stack((valid, won, hp_loss.clip(-1, 1)), axis=-1)
 
 
-class PendingCombatOutcomes:
-    """Keep earlier rollout fragments until each slot's current fight resolves."""
+def fight_end_center(obs, advantages, returns, term, trunc, combat_cut, gamma_lam, practice=None, min_n=16):
+    """Per-act mean centering of fight-end advantages (AlphaDefect combat_fight_center).
 
-    def __init__(self, count):
-        self.by_slot = [[] for _ in range(count)]
-
-    def advance(self, batch):
-        ongoing = (batch.obs[..., BATTLE_COL] != 0) & (batch.fight_result == 0)
-        inputs = (batch.obs, batch.masks, batch.previews, batch.practice, batch.privileged)
-        completed = []
-        for slot, pending in enumerate(self.by_slot):
-            boundaries = np.flatnonzero(~ongoing[:, slot])
-            if boundaries.size:
-                end = boundaries[0]
-                result = batch.fight_result[end, slot]
-                if abs(result) == 1:
-                    completed.extend((rows, result, batch.after_hp[end, slot]) for rows in pending)
-                pending.clear()
-            if ongoing[-1, slot]:
-                start = boundaries[-1] + 1 if boundaries.size else 0
-                pending.append(tuple(x[start:, slot].copy() if x is not None else None for x in inputs))
-        return completed
-
-
-def outcome_minibatches(completed, size):
-    chunks = []
-    remaining = size
-    for rows, result, hp in completed:
-        start = 0
-        while start < len(rows[0]):
-            stop = min(start + remaining, len(rows[0]))
-            part = tuple(x[start:stop] if x is not None else None for x in rows)
-            chunks.append((*part, outcome_labels(part[0], result, hp)))
-            remaining -= stop - start
-            start = stop
-            if remaining == 0:
-                yield tuple(np.concatenate(column) if column[0] is not None else None for column in zip(*chunks))
-                chunks.clear()
-                remaining = size
-    if chunks:
-        yield tuple(np.concatenate(column) if column[0] is not None else None for column in zip(*chunks))
+    Removes systematic offset between combat_value and macro_value at fight end without adding variance.
+    """
+    steps, count = advantages.shape
+    battle = obs[..., BATTLE_COL].astype(bool)
+    acts = obs[..., ACT_COL].astype(np.int32)
+    spans = []
+    for slot in range(count):
+        t = 0
+        while t < steps:
+            if not battle[t, slot] or (practice is not None and practice[t, slot]):
+                t += 1
+                continue
+            start = t
+            while t + 1 < steps and battle[t + 1, slot] and not (
+                term[t, slot] or trunc[t, slot] or combat_cut[t, slot]
+                or (practice is not None and practice[t + 1, slot])
+            ):
+                t += 1
+            last = t
+            # Center only fights that actually ended inside this rollout (not clipped by rollout boundary).
+            ended_inside = (last + 1 < steps and not battle[last + 1, slot]) or term[last, slot]
+            if ended_inside and not trunc[last, slot]:
+                spans.append((slot, start, last, int(acts[start, slot])))
+            t = last + 1
+    by_act = {}
+    for slot, start, last, act in spans:
+        by_act.setdefault(act, []).append(float(advantages[last, slot]))
+    means = {act: float(np.mean(vals)) for act, vals in by_act.items() if len(vals) >= min_n}
+    for slot, start, last, act in spans:
+        mean = means.get(act)
+        if mean is None:
+            continue
+        weights = (gamma_lam ** np.arange(last - start, -1, -1, dtype=np.float32)) * mean
+        advantages[start:last + 1, slot] -= weights
+        returns[start:last + 1, slot] -= weights
 
 
 def compute_labels(batch, last, with_future):
@@ -127,34 +126,35 @@ def compute_labels(batch, last, with_future):
 
 
 def combat_outcome_loss(prediction, labels):
-    win_loss = F.binary_cross_entropy_with_logits(prediction[:, 0], labels[:, 1], reduction='none')
-    hp_loss = (prediction[:, 1] - labels[:, 2]).square()
+    pred = prediction.float()
+    win_loss = F.binary_cross_entropy_with_logits(pred[:, 0], labels[:, 1], reduction='none')
+    hp_loss = (pred[:, 1] - labels[:, 2]).square()
     valid = labels[:, 0]
     return ((win_loss + 4 * hp_loss) * valid).sum() / valid.sum().clamp_min(1)
 
 
 def paper_losses(model, output, action, target, aux, future):
-    _, _, hl, outcome, readout, (row, candidate) = output
-    # Gaussian mass per value bin, clipped to the published support.
+    _, _, _, hl, outcome, readout, (row, candidate) = output
     edges = model.hl_edges
-    center = target.clamp(edges[0], edges[-1])
+    center = target.float().clamp(edges[0], edges[-1])
     sigma = 0.75 * (edges[1] - edges[0])
     cdf = torch.special.ndtr((edges - center[:, None]) / sigma)
     bins = cdf.diff(dim=1)
     bins = bins / bins.sum(1, keepdim=True).clamp_min(1e-8)
-    hl_loss = -(F.log_softmax(hl, dim=1) * bins).sum(1).mean()
+    hl_loss = -(F.log_softmax(hl.float(), dim=1) * bins).sum(1).mean()
     outcome_loss = combat_outcome_loss(outcome, aux)
     future_loss = hl_loss.new_zeros(())
-    if future is not None:
+    if future is not None and readout is not None:
         chosen = candidate == action[row]
         labels = future[row[chosen]]
         valid = labels[:, :1]
         y = labels[:, 1:]
         count = valid.sum().clamp_min(1)
         with torch.no_grad():
-            center = (y * valid).sum(0) / count
-            std = (((y - center).square() * valid).sum(0) / count).sqrt().clamp_min(1e-3)
-            model.future_target_std.add_(0.01 * (count > 16) * (std - model.future_target_std))
-        error = ((readout[chosen] - y) / model.future_target_std).square().mean(1)
+            center_y = (y * valid).sum(0) / count
+            floor = y.new_tensor([1e-2, 1e-2, 1e-2, 5e-2, 5e-2])
+            std = (((y - center_y).square() * valid).sum(0) / count).sqrt().clamp_min(floor)
+            model.future_target_std.add_(0.01 * (count > 16).float() * (std - model.future_target_std))
+        error = ((readout[chosen].float() - y) / model.future_target_std).square().mean(1)
         future_loss = (error * valid[:, 0]).sum() / count
     return hl_loss, outcome_loss, future_loss
