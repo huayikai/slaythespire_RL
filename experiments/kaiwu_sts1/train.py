@@ -1,8 +1,9 @@
-"""Independent Kaiwu-style STS1 training entry point."""
+"""Independent Kaiwu-style STS1 training entry point (DAG map + FiLM multi-head QK)."""
 
 import argparse
 from collections import deque
 from contextlib import nullcontext
+from copy import deepcopy
 import json
 from pathlib import Path
 from time import perf_counter
@@ -10,24 +11,103 @@ from time import perf_counter
 import numpy as np
 import torch
 from sts_rl import native as N, run_seed
+from sts_rl.rewards import combat_hp_lost
 
-from sts1_ppo.train import Rollout, checkpoint, optimize, read_checkpoint, resolve_device, summarize, write_scalars
+from sts1_ppo.model import BATTLE_COL, LAYOUT, SCREEN, SCREEN_COL, policy_action_mask
+from sts1_ppo.train import (ModelEMA, Rollout, as_tensor, build_optimizers, checkpoint,
+                            optimize, read_checkpoint, resolve_device, summarize, write_scalars)
 
 from .model import KaiwuPolicy
 from .rewards import AlphaDefectEnv
 
 
-MODEL = 'kaiwu_entity_attention'
+MODEL = 'kaiwu_dag_film_qk'
 LOCKED_CONFIG = ('seed', 'character', 'ascension', 'final_act', 'd_model', 'layers', 'heads',
-                 'action_preview', 'practice_fraction', 'num_envs', 'max_episode_steps',
-                 'gamma', 'gae_lambda', 'dual_gae', 'macro_gae_lambda')
+                 'score_heads', 'action_preview', 'practice_fraction', 'num_envs',
+                 'max_episode_steps', 'gamma', 'gae_lambda', 'dual_gae', 'macro_gae_lambda')
+
+
+def make_env(cfg, n, training=False):
+    practice_slots = 0
+    if training and cfg.practice_fraction:
+        practice_slots = min(n - 1, max(1, round(n * cfg.practice_fraction)))
+    return AlphaDefectEnv(
+        n=n,
+        ascension=cfg.ascension,
+        threads=min(n, cfg.env_threads),
+        max_steps=cfg.max_episode_steps,
+        final_act=cfg.final_act,
+        act1_boss_reward=cfg.act1_boss_reward,
+        loop_cut=cfg.loop_cut,
+        stall_turns=cfg.stall_turns if training else cfg.eval_stall_turns,
+        copy=False,
+        characters=cfg.character,
+        practice_slots=practice_slots,
+        practice_boss_fraction=cfg.practice_boss_fraction if practice_slots else None,
+        practice_act_weights=tuple(cfg.practice_act_weights),
+    )
+
+
+@torch.no_grad()
+def evaluate_kaiwu(model, cfg, episodes, seed, device, ema=None):
+    eval_model = model
+    if ema is not None:
+        eval_model = deepcopy(model)
+        ema.copy_to(eval_model)
+    eval_model.eval()
+    result = []
+    gold_taken = gold_skipped = 0
+    combat_damage = 0.0
+    choice_offset, n_choices, choice_width = LAYOUT['choices']
+    choice_end = choice_offset + n_choices * choice_width
+    gold_kind = N.CHOICE_KINDS.index('GOLD')
+    skip_kind = N.CHOICE_KINDS.index('SKIP')
+    for start in range(0, episodes, cfg.num_envs):
+        n = min(cfg.num_envs, episodes - start)
+        env = make_env(cfg, n, training=False)
+        obs, info = env.reset(seed=seed + start)
+        outcomes = [None] * n
+        active = np.ones(n, dtype=bool)
+        pending = n
+        while pending:
+            mask = as_tensor(policy_action_mask(obs, info['mask']), device).bool()
+            preview = as_tensor(env.action_previews(), device) if cfg.action_preview else None
+            logits, _ = eval_model(as_tensor(obs, device), mask, preview)
+            actions = logits.masked_fill(~mask, -torch.inf).argmax(dim=1).cpu().numpy()
+            kinds = obs[:, choice_offset:choice_end].reshape(n, n_choices, choice_width)[:, :, 0]
+            rewards = active & (obs[:, SCREEN_COL] == SCREEN['REWARDS'])
+            choosing = (actions >= N.ACT_CHOOSE) & (actions < N.ACT_CONFIRM)
+            chosen = kinds[np.arange(n), np.clip(actions - N.ACT_CHOOSE, 0, n_choices - 1)]
+            gold_taken += int(np.count_nonzero(rewards & choosing & (chosen == gold_kind)))
+            leaving = rewards & choosing & (chosen == skip_kind)
+            gold_skipped += int(np.count_nonzero((kinds == gold_kind) & leaving[:, None]))
+            prior = obs[:, :BATTLE_COL + 1].copy()
+            obs, _, terminated, truncated, info = env.step(actions)
+            hp_after = np.where(terminated | truncated, info['final_obs'][:, 0], obs[:, 0])
+            combat_damage += float(combat_hp_lost(prior, hp_after)[active].sum())
+            for ep in info['episodes']:
+                slot = ep['slot']
+                if outcomes[slot] is None:
+                    outcomes[slot] = ep
+                    active[slot] = False
+                    pending -= 1
+        result.extend(outcomes)
+    stats = summarize(result)
+    stats['mean_combat_hp_loss'] = combat_damage / episodes
+    stats['reward_gold_claims'] = gold_taken
+    stats['reward_gold_skips'] = gold_skipped
+    stats['reward_gold_claim_rate'] = gold_taken / (gold_taken + gold_skipped) if gold_taken + gold_skipped else None
+    return stats
 
 
 def parse_args(argv):
     pre = argparse.ArgumentParser(add_help=False)
-    pre.add_argument('--resume', type=Path)
+    source = pre.add_mutually_exclusive_group()
+    source.add_argument('--resume', type=Path)
+    source.add_argument('--init-from', type=Path)
     head, _ = pre.parse_known_args(argv)
-    saved = read_checkpoint(head.resume) if head.resume else None
+    saved = read_checkpoint(head.resume or head.init_from) if (head.resume or head.init_from) else None
+
     p = argparse.ArgumentParser(description=__doc__, parents=[pre])
     p.add_argument('--out', required=True)
     p.add_argument('--total-steps', type=int, default=1_000_000)
@@ -36,120 +116,189 @@ def parse_args(argv):
     p.add_argument('--character', choices=[name.lower() for name in N.CHARACTERS], default='ironclad')
     p.add_argument('--ascension', type=int, choices=range(21), default=0)
     p.add_argument('--final-act', action=argparse.BooleanOptionalAction, default=False)
-    p.add_argument('--num-envs', type=int, default=32)
-    p.add_argument('--env-threads', type=int, default=4)
+    p.add_argument('--act1-boss-reward', type=float, default=0.5)
+
+    p.add_argument('--num-envs', type=int, default=64)
+    p.add_argument('--env-threads', type=int, default=8)
     p.add_argument('--torch-threads', type=int, default=2)
     p.add_argument('--max-episode-steps', type=int, default=5000)
-    p.add_argument('--d-model', type=int, default=128)
-    p.add_argument('--layers', type=int, default=2)
+    p.add_argument('--loop-cut', action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument('--stall-turns', type=int, default=8)
+    p.add_argument('--eval-stall-turns', type=int, default=20)
+
+    p.add_argument('--d-model', type=int, default=256)
+    p.add_argument('--layers', type=int, default=4)
     p.add_argument('--heads', type=int, default=4)
-    p.add_argument('--action-preview', action=argparse.BooleanOptionalAction, default=False)
-    p.add_argument('--practice-fraction', type=float, default=0.0)
+    p.add_argument('--score-heads', type=int, default=8)
+    p.add_argument('--action-preview', action=argparse.BooleanOptionalAction, default=True)
+
+    p.add_argument('--practice-fraction', type=float, default=0.5)
+    p.add_argument('--practice-boss-fraction', type=float, default=0.20)
+    p.add_argument('--practice-act-weights', type=float, nargs=4, default=[0.35, 0.55, 0.10, 0.0],
+                   metavar='WEIGHT')
+
     p.add_argument('--rollout-steps', type=int, default=256)
-    p.add_argument('--minibatch', type=int, default=1024)
+    p.add_argument('--minibatch', type=int, default=2048)
+    p.add_argument('--grad-accum', type=int, default=1)
     p.add_argument('--epochs', type=int, default=2)
-    p.add_argument('--lr', type=float, default=0.0003)
-    p.add_argument('--gamma', type=float, default=0.995)
+    p.add_argument('--optimizer', choices=('adam', 'muon'), default='muon')
+    p.add_argument('--lr', type=float, default=3e-4)
+    p.add_argument('--muon-lr', type=float, default=None)
+    p.add_argument('--ema-decay', type=float, default=0.999)
+    p.add_argument('--gamma', type=float, default=1.0)
     p.add_argument('--gae-lambda', type=float, default=0.95)
-    p.add_argument('--dual-gae', action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument('--dual-gae', action=argparse.BooleanOptionalAction, default=True)
     p.add_argument('--macro-gae-lambda', type=float, default=0.95)
+    p.add_argument('--fight-end-center', action=argparse.BooleanOptionalAction, default=True)
     p.add_argument('--clip', type=float, default=0.2)
-    p.add_argument('--target-kl', type=float, default=0.02)
+    p.add_argument('--target-kl', type=float, default=0.03)
     p.add_argument('--value-coef', type=float, default=0.5)
-    p.add_argument('--entropy-coef', type=float, default=0.025)
+    p.add_argument('--entropy-coef', type=float, default=0.01)
     p.add_argument('--macro-entropy-coef', type=float, default=0.05)
-    p.add_argument('--max-grad-norm', type=float, default=0.5)
+    p.add_argument('--max-grad-norm', type=float, default=1.0)
+    p.add_argument('--bf16', action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument('--compile', action=argparse.BooleanOptionalAction, default=False)
     p.add_argument('--save-every', type=int, default=50)
     p.add_argument('--log-every', type=int, default=10)
+    p.add_argument('--eval-every', type=int, default=100)
+    p.add_argument('--eval-episodes', type=int, default=128)
+    p.add_argument('--eval-seed', type=int, default=200001)
     p.add_argument('--tensorboard', action=argparse.BooleanOptionalAction, default=True)
+
     if saved:
         if saved['config'].get('model') != MODEL or saved['format'] != 2:
-            p.error('--resume needs a Kaiwu entity-attention checkpoint from this experiment')
-        defaults = {key: value for key, value in saved['config'].items() if key not in ('resume', 'out')}
+            p.error('--resume/--init-from needs a Kaiwu DAG+FiLM-QK checkpoint from this experiment')
+        skip = {'resume', 'init_from', 'out'}
+        if head.init_from:
+            skip.add('total_steps')
+        defaults = {key: value for key, value in saved['config'].items() if key not in skip}
         p.set_defaults(**defaults)
     cfg = p.parse_args(argv)
     cfg.model = MODEL
-    if saved:
+    if saved and cfg.resume:
         for key in LOCKED_CONFIG:
-            if getattr(cfg, key) != saved['config'][key]:
+            if key in saved['config'] and getattr(cfg, key) != saved['config'][key]:
                 p.error(f'cannot change {key} when resuming')
         if cfg.total_steps <= saved['step']:
             p.error('--total-steps must exceed the saved step')
+    if saved and cfg.init_from:
+        for key in ('d_model', 'layers', 'heads', 'score_heads', 'action_preview'):
+            if key in saved['config'] and getattr(cfg, key) != saved['config'][key]:
+                p.error(f'cannot change architecture field {key} with --init-from')
+
     positive = ('total_steps', 'num_envs', 'env_threads', 'torch_threads', 'max_episode_steps', 'd_model',
-                'layers', 'heads', 'rollout_steps', 'minibatch', 'epochs', 'lr', 'clip', 'target_kl',
-                'max_grad_norm', 'save_every', 'log_every')
+                'layers', 'heads', 'score_heads', 'rollout_steps', 'minibatch', 'grad_accum', 'epochs',
+                'lr', 'clip', 'target_kl', 'max_grad_norm', 'save_every', 'log_every')
     if any(not np.isfinite(getattr(cfg, key)) or getattr(cfg, key) <= 0 for key in positive):
         p.error('step counts, sizes, learning rate and clipping limits must be positive and finite')
-    if cfg.d_model < 2 or cfg.d_model % cfg.heads:
-        p.error('--d-model must be at least two and divisible by --heads')
+    if cfg.d_model < 2 or cfg.d_model % cfg.heads or cfg.d_model % cfg.score_heads:
+        p.error('--d-model must be divisible by --heads and --score-heads')
     if not 0 <= cfg.practice_fraction < 1 or (cfg.practice_fraction and cfg.num_envs < 2):
         p.error('--practice-fraction requires [0, 1) and at least two environments when enabled')
+    if not 0 <= cfg.practice_boss_fraction <= 1:
+        p.error('--practice-boss-fraction must be in [0, 1]')
+    if not all(np.isfinite(w) and w >= 0 for w in cfg.practice_act_weights) or not any(cfg.practice_act_weights):
+        p.error('--practice-act-weights requires four nonnegative finite weights with at least one positive')
     if any(not 0 <= value <= 1 for value in (cfg.gamma, cfg.gae_lambda, cfg.macro_gae_lambda)):
         p.error('discount and GAE coefficients must be in [0, 1]')
+    if not (0 <= cfg.ema_decay < 1):
+        p.error('--ema-decay must be in [0, 1)')
+    if cfg.stall_turns < 0 or cfg.eval_stall_turns < 0:
+        p.error('--stall-turns and --eval-stall-turns must be nonnegative')
     if any(not np.isfinite(value) or value < 0 for value in (cfg.value_coef, cfg.entropy_coef, cfg.macro_entropy_coef)):
         p.error('value and entropy coefficients must be nonnegative and finite')
+    if cfg.muon_lr is None:
+        cfg.muon_lr = 2.0 * cfg.lr
+    elif not np.isfinite(cfg.muon_lr) or cfg.muon_lr <= 0:
+        p.error('--muon-lr must be positive and finite')
     cfg.resume = str(cfg.resume) if cfg.resume else None
+    cfg.init_from = str(cfg.init_from) if cfg.init_from else None
     return cfg, saved
 
 
 def main(argv=None):
     cfg, saved = parse_args(argv)
     device = resolve_device(cfg.device)
+    if device.type == 'cuda':
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
     torch.set_num_threads(cfg.torch_threads)
     torch.manual_seed(cfg.seed)
     rng = np.random.default_rng(cfg.seed)
     practice_slots = 0
     if cfg.practice_fraction:
         practice_slots = min(cfg.num_envs - 1, max(1, round(cfg.num_envs * cfg.practice_fraction)))
-    model = KaiwuPolicy(cfg.d_model, cfg.layers, cfg.heads, cfg.action_preview, bool(practice_slots)).to(device)
-    optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr, eps=1e-5)
+
+    model = KaiwuPolicy(cfg.d_model, cfg.layers, cfg.heads, cfg.action_preview,
+                        bool(practice_slots), score_heads=cfg.score_heads).to(device)
+    if saved:
+        weights = saved['model'].copy()
+        if bool(practice_slots) and saved.get('practice_value') is not None:
+            weights.update({f'practice_critic.{key}': value for key, value in saved['practice_value'].items()})
+        elif bool(practice_slots):
+            weights.update({f'practice_critic.{key}': value for key, value in model.practice_critic.state_dict().items()})
+        model.load_state_dict(weights)
+
+    optimizer, muon, fh_opt, own_clip = build_optimizers(model, cfg, device)
+    ema = ModelEMA(model, decay=cfg.ema_decay) if cfg.ema_decay > 0 else None
+
     step = update = episodes_total = 0
     recent = deque(maxlen=100)
     practice_recent = deque(maxlen=100)
-    if saved:
-        weights = saved['model'].copy()
-        if saved['practice_value'] is not None:
-            weights.update({f'practice_critic.{key}': value for key, value in saved['practice_value'].items()})
-        model.load_state_dict(weights)
+    practice_boss_results = [deque(maxlen=100) for _ in range(4)]
+    if saved and cfg.resume:
         optimizer.load_state_dict(saved['optimizer'])
         for group in optimizer.param_groups:
             group['lr'] = cfg.lr
+        if muon is not None and saved.get('muon') is not None:
+            muon.load_state_dict(saved['muon'])
+        if ema is not None and saved.get('ema') is not None:
+            ema.load_state_dict(saved['ema'], device)
         step, update, episodes_total = saved['step'], saved['update'], saved['episodes_total']
         recent.extend(saved['recent'])
         rng.bit_generator.state = saved['numpy_rng']
         torch.set_rng_state(saved['torch_rng'])
         if device.type == 'cuda' and saved['cuda_rng'] is not None:
             torch.cuda.set_rng_state(saved['cuda_rng'], device)
+        print(f'Resuming from step {step}, update {update} with fresh game episodes.', flush=True)
+    del saved
 
-    env = AlphaDefectEnv(n=cfg.num_envs, ascension=cfg.ascension, threads=min(cfg.num_envs, cfg.env_threads),
-                         max_steps=cfg.max_episode_steps, final_act=cfg.final_act, copy=False,
-                         characters=cfg.character, practice_slots=practice_slots,
-                         practice_boss_fraction=0.55 if practice_slots else None,
-                         practice_act_weights=(0.181818, 0.309091, 0.509091, 0.0))
-    obs, info = env.reset(seed=run_seed(cfg.seed, step) if saved else cfg.seed)
+    forward_fn = torch.compile(model, dynamic=True) if (cfg.compile and device.type == 'cuda') else model
+    env = make_env(cfg, cfg.num_envs, training=True)
+    obs, info = env.reset(seed=run_seed(cfg.seed, step) if cfg.resume else cfg.seed)
     mask = info['mask']
     batch = Rollout(cfg.rollout_steps, cfg.num_envs, cfg.action_preview, bool(practice_slots))
     out = Path(cfg.out)
+    SummaryWriter = None
     if cfg.tensorboard:
         from torch.utils.tensorboard import SummaryWriter
     out.mkdir(parents=True, exist_ok=False)
     (out / 'config.json').write_text(json.dumps(vars(cfg), indent=2), encoding='utf-8')
-    print(f'{cfg.model} on {device}, {sum(p.numel() for p in model.parameters()):,} parameters', flush=True)
-    board = SummaryWriter(str(out / 'tensorboard'), flush_secs=10) if cfg.tensorboard else nullcontext()
+    print(f'{cfg.model} on {device}, {sum(p.numel() for p in model.parameters()):,} parameters'
+          f' (d={cfg.d_model}, L={cfg.layers}, score_heads={cfg.score_heads}, opt={cfg.optimizer},'
+          f' ema={cfg.ema_decay}, bf16={cfg.bf16 and device.type == "cuda"})', flush=True)
+
+    board = SummaryWriter(str(out / 'tensorboard'), flush_secs=10) if SummaryWriter is not None else nullcontext()
     with (out / 'metrics.jsonl').open('w', encoding='utf-8') as log, board as writer:
         while step < cfg.total_steps:
             start = perf_counter()
             obs, mask, last, episodes = batch.collect(env, model, obs, mask, device)
             sampled = perf_counter()
-            stats = optimize(model, optimizer, batch, last, cfg, device, rng)
+            stats = optimize(model, optimizer, batch, last, cfg, device, rng,
+                             own_clip=own_clip, muon=muon, fh_opt=fh_opt, forward_fn=forward_fn)
+            if ema is not None:
+                ema.update(model)
             step += batch.actions.size
             update += 1
             for ep in episodes:
                 if ep.get('practice'):
-                    practice_recent.append((bool(ep['won']), bool(ep['truncated'])))
+                    practice_recent.append(ep)
+                    if ep['room'] == 'BOSS' and not ep['truncated']:
+                        practice_boss_results[ep['act'] - 1].append(ep['won'])
                 else:
                     episodes_total += 1
                     summary = {key: ep[key] for key in ('act', 'floor', 'won', 'final_act', 'truncated', 'return', 'length')}
+                    summary['stalled'] = bool(ep.get('stalled', False))
                     summary['path'] = [room for room in ep['path'] if room['room'] == 'BOSS']
                     recent.append(summary)
             train_stats = summarize(recent)
@@ -159,12 +308,26 @@ def main(argv=None):
                      'rollout_steps_per_second': batch.actions.size / (sampled - start)}
             row = {'step': step, 'update': update, **speed, 'train': train_stats, **stats}
             if practice_slots:
-                finished = [won for won, truncated in practice_recent if not truncated]
-                row['practice'] = {'episodes': len(practice_recent), 'step_share': float(batch.practice.mean()),
-                                   'win_rate': sum(finished) / len(finished) if finished else None}
+                n_p = len(practice_recent)
+                completed = sum(not e['truncated'] for e in practice_recent)
+                row['practice'] = {
+                    'pool_size': env.native.practice_pool_size,
+                    'step_share': float(batch.practice.mean()),
+                    'episodes': n_p,
+                    'win_rate': sum(e['won'] for e in practice_recent) / completed if completed else None,
+                    'mean_hp_lost': sum(e['hp_lost'] for e in practice_recent) / n_p if n_p else None,
+                    'boss_share': sum(e['room'] == 'BOSS' for e in practice_recent) / n_p if n_p else None,
+                    'elite_share': sum(e['room'] == 'ELITE' for e in practice_recent) / n_p if n_p else None,
+                }
+                for act, results in enumerate(practice_boss_results, start=1):
+                    row['practice'][f'act{act}_boss_win_rate'] = sum(results) / len(results) if results else None
+                    row['practice'][f'act{act}_boss_episodes'] = len(results)
             final = step >= cfg.total_steps
             if final or update % cfg.save_every == 0:
-                checkpoint(out / 'latest.pt', model, optimizer, cfg, step, update, rng, device, recent, episodes_total)
+                checkpoint(out / 'latest.pt', model, optimizer, cfg, step, update, rng, device, recent,
+                           episodes_total, muon=muon, fh_opt=fh_opt, ema=ema)
+            if cfg.eval_episodes and (final or (cfg.eval_every and update % cfg.eval_every == 0)):
+                row['eval'] = evaluate_kaiwu(model, cfg, cfg.eval_episodes, cfg.eval_seed, device, ema=ema)
             line = json.dumps(row, allow_nan=False)
             log.write(line + '\n')
             log.flush()
@@ -174,7 +337,9 @@ def main(argv=None):
                 write_scalars(writer, 'speed', speed, step)
                 if practice_slots:
                     write_scalars(writer, 'practice', row['practice'], step)
-            if final or update == 1 or update % cfg.log_every == 0:
+                if 'eval' in row:
+                    write_scalars(writer, 'eval', row['eval'], step)
+            if final or update == 1 or update % cfg.log_every == 0 or 'eval' in row:
                 print(line, flush=True)
 
 

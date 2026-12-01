@@ -1,21 +1,119 @@
-"""Entity attention, map CNN and candidate query scoring for STS1."""
+"""Entity attention, reverse-row DAG map encoder, and FiLM multi-head query-key scoring for STS1."""
 
 import torch
 from torch import nn
 from sts_rl import native as N
 
-from sts1_ppo.model import EntityPolicy, LAYOUT, SCREEN, masked_mean, mlp, scaled
+from sts1_ppo.model import CHOICE, EntityPolicy, LAYOUT, SCREEN, block, masked_mean, mlp, public_map, scaled
 from sts1_ppo.paper_model import AlphaDefectPolicy
+
+
+ROOM_MONSTER = N.ROOM_NAMES.index('MONSTER') + 1
+ROOM_EVENT = N.ROOM_NAMES.index('EVENT') + 1
+ROOM_ELITE = N.ROOM_NAMES.index('ELITE') + 1
+ROOM_REST = N.ROOM_NAMES.index('REST') + 1
+ROOM_SHOP = N.ROOM_NAMES.index('SHOP') + 1
+MAP_DP_DIM = 8
+
+
+def map_route_dp(rooms: torch.Tensor, edges: torch.Tensor, burning_xy: torch.Tensor) -> torch.Tensor:
+    """Exact 14-step reverse DP along real map edges (row 14 -> row 0).
+
+    Returns per-node lookahead statistics [B, 15, 7, 8]:
+      0: min reachable elites       1: max reachable elites
+      2: min reachable rests        3: max reachable rests
+      4: max reachable shops        5: max reachable events
+      6: can reach burning elite    7: min steps to next rest (16 if none)
+    """
+    B = rooms.size(0)
+    dev = rooms.device
+    valid = rooms > 0
+    is_elite = (rooms == ROOM_ELITE).float()
+    is_rest = (rooms == ROOM_REST).float()
+    is_shop = (rooms == ROOM_SHOP).float()
+    is_event = (rooms == ROOM_EVENT).float()
+
+    # Mark burning elite node if present in this act (burning_xy = [x, y], -1 if none).
+    rows = torch.arange(15, device=dev)[None, :, None]
+    cols = torch.arange(7, device=dev)[None, None, :]
+    bx = burning_xy[:, 0].long()[:, None, None]
+    by = burning_xy[:, 1].long()[:, None, None]
+    is_burning = ((bx >= 0) & (by >= 0) & (rows == by) & (cols == bx)).float()
+
+    min_e = torch.zeros(B, 15, 7, device=dev)
+    max_e = torch.zeros(B, 15, 7, device=dev)
+    min_r = torch.zeros(B, 15, 7, device=dev)
+    max_r = torch.zeros(B, 15, 7, device=dev)
+    max_s = torch.zeros(B, 15, 7, device=dev)
+    max_v = torch.zeros(B, 15, 7, device=dev)
+    can_b = torch.zeros(B, 15, 7, device=dev)
+    dist_r = torch.full((B, 15, 7), 16.0, device=dev)
+
+    # Row 14 base case (right before Act boss).
+    min_e[:, 14] = is_elite[:, 14]
+    max_e[:, 14] = is_elite[:, 14]
+    min_r[:, 14] = is_rest[:, 14]
+    max_r[:, 14] = is_rest[:, 14]
+    max_s[:, 14] = is_shop[:, 14]
+    max_v[:, 14] = is_event[:, 14]
+    can_b[:, 14] = is_burning[:, 14]
+    dist_r[:, 14] = torch.where(is_rest[:, 14] > 0, 0.0, 16.0)
+
+    def shift3(row_vals: torch.Tensor, pad_val: float) -> torch.Tensor:
+        pad = row_vals.new_full((B, 1), pad_val)
+        left = torch.cat((pad, row_vals[:, :-1]), dim=1)
+        right = torch.cat((row_vals[:, 1:], pad), dim=1)
+        return torch.stack((left, row_vals, right), dim=-1)
+
+    for r in range(13, -1, -1):
+        e = edges[:, r]
+        v_next = valid[:, r + 1]
+        v3 = shift3(v_next.float(), 0.0) > 0.5
+        edge_mask = torch.stack(((e & 1) != 0, (e & 2) != 0, (e & 4) != 0), dim=-1) & v3
+        has_child = edge_mask.any(dim=-1)
+
+        def agg_min(arr: torch.Tensor) -> torch.Tensor:
+            c = shift3(arr[:, r + 1], 1e4).masked_fill(~edge_mask, 1e4).amin(dim=-1)
+            return torch.where(has_child, c, torch.zeros_like(c))
+
+        def agg_max(arr: torch.Tensor) -> torch.Tensor:
+            c = shift3(arr[:, r + 1], -1e4).masked_fill(~edge_mask, -1e4).amax(dim=-1)
+            return torch.where(has_child, c, torch.zeros_like(c))
+
+        min_e[:, r] = is_elite[:, r] + agg_min(min_e)
+        max_e[:, r] = is_elite[:, r] + agg_max(max_e)
+        min_r[:, r] = is_rest[:, r] + agg_min(min_r)
+        max_r[:, r] = is_rest[:, r] + agg_max(max_r)
+        max_s[:, r] = is_shop[:, r] + agg_max(max_s)
+        max_v[:, r] = is_event[:, r] + agg_max(max_v)
+        can_b[:, r] = torch.maximum(is_burning[:, r], agg_max(can_b))
+        next_dr = shift3(dist_r[:, r + 1], 16.0).masked_fill(~edge_mask, 16.0).amin(dim=-1)
+        dist_r[:, r] = torch.where(is_rest[:, r] > 0, 0.0, torch.where(has_child, (next_dr + 1.0).clamp_max(16.0), 16.0))
+
+    stats = torch.stack((min_e, max_e, min_r, max_r, max_s, max_v, can_b, dist_r), dim=-1)
+    return stats * valid.unsqueeze(-1)
 
 
 class KaiwuPolicy(EntityPolicy):
     creature_embeddings = AlphaDefectPolicy.creature_embeddings
     pool = AlphaDefectPolicy.pool
+    _attend_packed = AlphaDefectPolicy._attend_packed
+    _context = AlphaDefectPolicy._context
 
-    def __init__(self, d=128, layers=2, heads=4, action_preview=False, practice=False):
+    def __init__(self, d=256, layers=4, heads=4, action_preview=True, practice=False, score_heads=8):
         super().__init__(d, layers, heads, action_preview=action_preview, practice_mode_embedding=practice)
+        self.heads = heads
+        self.score_heads = score_heads if d % score_heads == 0 else heads
+        self.score_dk = d // self.score_heads
+        self.score_scale = self.score_dk ** -0.5
+
+        # Match AlphaDefect's 4*d FFN width in Pre-LN Transformer.
+        layer = nn.TransformerEncoderLayer(d, heads, 4 * d, dropout=0, batch_first=True, norm_first=True)
+        self.encoder = nn.TransformerEncoder(layer, layers, norm=nn.LayerNorm(d), enable_nested_tensor=False)
+
         self.player_numbers = nn.Linear(N.N_PLAYER_BASE + 2 + LAYOUT['class'][2] - N.CLASS_DEFECT, d)
-        self.monster_numbers = nn.Linear(N.MONSTER_BASE - 4, d)
+        # Monster base [1..6] + [11] publicMiscInfo = 7 features (matches AlphaDefectPolicy.creature_embeddings).
+        self.monster_numbers = nn.Linear(N.MONSTER_BASE - 5, d)
         self.player_power_id = nn.Embedding(LAYOUT['player'][2] - N.N_PLAYER_BASE, d)
         self.monster_power_id = nn.Embedding(LAYOUT['monsters'][2] - N.MONSTER_BASE, d)
         self.power_amount = nn.Linear(1, d)
@@ -25,57 +123,185 @@ class KaiwuPolicy(EntityPolicy):
         self.pool_item = mlp(d, 2 * d, d)
         del self.pool_count
         self.pool_count = nn.Parameter(torch.zeros(5, d))
-        for mixer in (self.bind_power, self.bind_move, self.pool_item):
-            nn.init.zeros_(mixer[-1].weight)
-            nn.init.zeros_(mixer[-1].bias)
+        self.decision_task = nn.Linear(3, d)
+        self.choice_action_kind = nn.Embedding(len(CHOICE), d, padding_idx=0)
 
+        # Reverse-row DAG map encoder (14-step Mean+Max message passing + exact DP route summary).
         self.map_row = nn.Linear(2, d)
-        self.map_cnn = nn.Sequential(
-            nn.Conv2d(d, d // 2, 3, padding=1), nn.ReLU(),
-            nn.Conv2d(d // 2, d, 3, padding=1), nn.ReLU(),
-        )
+        self.map_route_proj = nn.Linear(MAP_DP_DIM, d)
+        self.map_dag = mlp(3 * d, 2 * d, d)
+        self.map_boss_summary = nn.Linear(d, d)
+
+        # FiLM-modulated multi-head Query-Key candidate scoring (Option A).
         self.combat_actor = mlp(d, d, d)
         self.macro_actor = mlp(d, d, d)
         self.candidate = mlp(3 * d, 2 * d, d)
-        self.logit_scale = d ** -0.5
+        self.combat_film = nn.Linear(d, 2 * d)
+        self.macro_film = nn.Linear(d, 2 * d)
+        self.combat_gate = nn.Linear(d, self.score_heads)
+        self.macro_gate = nn.Linear(d, self.score_heads)
+
+        for mixer in (self.bind_power, self.bind_move, self.pool_item, self.map_dag):
+            nn.init.zeros_(mixer[-1].weight)
+            nn.init.zeros_(mixer[-1].bias)
+        for film in (self.combat_film, self.macro_film):
+            nn.init.zeros_(film.weight)
+            nn.init.zeros_(film.bias)
+        for gate in (self.combat_gate, self.macro_gate):
+            nn.init.zeros_(gate.weight)
+            nn.init.constant_(gate.bias, 1.0 / self.score_heads)
+
+        self.combat_value = mlp(d, 2 * d, 1)
+        self.macro_value = mlp(d, 2 * d, 1)
         if practice:
-            self.practice_critic = mlp(d, d, 1)
+            self.practice_critic = mlp(d, 2 * d, 1)
+
         self.register_buffer('action_kinds', torch.tensor([
             kind for kind, count in enumerate((N.ACT_POTION, N.ACT_DISCARD - N.ACT_POTION,
                                               N.ACT_END_TURN - N.ACT_DISCARD, 1, N.N_CHOICES, 1))
             for _ in range(count)
         ]), persistent=False)
+        self._use_packed = hasattr(torch.nested, 'nested_tensor_from_jagged')
 
-    def map_records(self, nodes, map_valid, screen):
-        positions = map_valid & (screen == SCREEN['MAP'])[:, None, None]
-        maps = positions.any(dim=(1, 2)).nonzero(as_tuple=True)[0]
-        if maps.numel():
-            rows, cols = torch.meshgrid(torch.arange(15, device=nodes.device),
+    def _encode_map_dag(self, rooms, edges, nodes, map_valid, screen, g):
+        """Propagate full 15-row lookahead along real map edges on MAP frames; emit 1 compact summary token."""
+        B, _, _, d = nodes.shape
+        is_map = (screen == SCREEN['MAP']) & map_valid.any(dim=(1, 2))
+        map_idx = is_map.nonzero(as_tuple=True)[0]
+        summary = nodes.new_zeros(B, 1, d)
+        if map_idx.numel() == 0:
+            return nodes, summary, is_map[:, None]
+
+        r_sub = rooms[map_idx]
+        e_sub = edges[map_idx]
+        v_sub = map_valid[map_idx]
+        dp = map_route_dp(r_sub, e_sub, g[map_idx, 24:26])
+        rows_g, cols_g = torch.meshgrid(torch.arange(15, device=nodes.device),
                                         torch.arange(7, device=nodes.device), indexing='ij')
-            coordinates = self.map_row(torch.stack((rows / 14, cols / 6), dim=-1))
-            grid = nodes[maps]
-            neighbors = self.map_cnn(grid.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
-            nodes = nodes.index_copy(0, maps, grid + neighbors + coordinates)
-        return nodes.flatten(1, 2), positions.flatten(1)
+        coords = self.map_row(torch.stack((rows_g / 14.0, cols_g / 6.0), dim=-1))
+        h = (nodes[map_idx] + coords + self.map_route_proj(scaled(dp))) * v_sub.unsqueeze(-1)
+
+        Bm = h.size(0)
+        h_rows = list(h.unbind(dim=1))
+        zero_col = h.new_zeros(Bm, 1, d)
+        neg_inf = h.new_full((Bm, 1, d), -1e4)
+        for r in range(13, -1, -1):
+            nxt = h_rows[r + 1]
+            v_nxt = v_sub[:, r + 1]
+            e = e_sub[:, r]
+            v_pad = v_nxt.new_zeros(Bm, 1)
+            v3 = torch.stack((
+                torch.cat((v_pad, v_nxt[:, :-1]), dim=1),
+                v_nxt,
+                torch.cat((v_nxt[:, 1:], v_pad), dim=1),
+            ), dim=-1)
+            edge_mask = torch.stack(((e & 1) != 0, (e & 2) != 0, (e & 4) != 0), dim=-1) & v3
+            count = edge_mask.sum(dim=-1, keepdim=True)
+            has_child = count > 0
+
+            c_zero = torch.stack((
+                torch.cat((zero_col, nxt[:, :-1]), dim=1),
+                nxt,
+                torch.cat((nxt[:, 1:], zero_col), dim=1),
+            ), dim=2)  # [Bm, 7, 3, d]
+            m_f = edge_mask.unsqueeze(-1).to(h.dtype)
+            mean_next = (c_zero * m_f).sum(dim=2) / count.clamp_min(1).to(h.dtype)
+
+            c_max = torch.stack((
+                torch.cat((neg_inf, nxt[:, :-1]), dim=1),
+                nxt,
+                torch.cat((nxt[:, 1:], neg_inf), dim=1),
+            ), dim=2).masked_fill(~edge_mask.unsqueeze(-1), -1e4).amax(dim=2)
+            max_next = torch.where(has_child, c_max, torch.zeros_like(c_max))
+
+            cur = h_rows[r]
+            delta = self.map_dag(torch.cat((cur, mean_next, max_next), dim=-1)).to(cur.dtype)
+            h_rows[r] = (cur + delta) * v_sub[:, r].unsqueeze(-1)
+
+        h_dag = torch.stack(h_rows, dim=1)
+        dag_nodes = nodes.index_copy(0, map_idx, h_dag)
+
+        # Compact map summary token: current node's DAG state (or row-0 mean before floor 1).
+        cur_x = g[map_idx, 10].long()
+        cur_y = g[map_idx, 11].long()
+        on_node = (cur_y >= 0) & (cur_y < 15) & (cur_x >= 0) & (cur_x < 7)
+        row0_mean = masked_mean(h_dag[:, 0], v_sub[:, 0])
+        gathered = h_dag[torch.arange(Bm, device=nodes.device), cur_y.clamp(0, 14), cur_x.clamp(0, 6)]
+        cur_summary = torch.where(on_node[:, None], gathered, row0_mean)
+        summary = summary.index_copy(0, map_idx, self.map_boss_summary(cur_summary).to(summary.dtype).unsqueeze(1))
+        return dag_nodes, summary, is_map[:, None]
 
     def encode(self, obs, practice=None):
-        core, valid, piles, choices, choice_valid, battle, screen, targets, potion_ids = self.records(obs, practice)
+        g = block(obs, 'global')[:, 0]
+        cls = block(obs, 'class')[:, 0]
+        battle = g[:, 7].bool()
+        screen = g[:, 6].long()
+        screen_emb = self.screen(screen)
+        glob = torch.cat((g[:, :6], g[:, 10:15], g[:, 16:17], g[:, 22:30]), dim=1)
+        glob = self.global_numbers(scaled(glob)) + screen_emb + self.character(cls[:, 0].long())
+        glob = glob + self.event_id(g[:, 9].long()) + self.boss_id(g[:, 15].long()) + self.room_id(g[:, 8].long())
+        if self.mode_embedding is not None and practice is not None:
+            glob = glob + self.mode_embedding(practice.long())
+
+        player = block(obs, 'player')[:, 0]
+        monsters = block(obs, 'monsters')
+        cls_tail = cls[:, N.CLASS_RETAIN + LAYOUT['hand'][1]:]
+        extra = torch.cat((cls[:, 2:3], cls_tail[:, :1], cls[:, N.CLASS_DEFECT:]), dim=1)
+        player, enemy = self.creature_embeddings(player, extra, cls, monsters)
+        nightmares = cls_tail[:, 1:13].reshape(-1, 4, 3)
+        pending_copies = self.cards(nightmares[..., 0].long(), nightmares[..., 1].long())
+        player = player + (pending_copies * scaled(nightmares[..., 2:3])).sum(dim=1)
+
+        monster_ids = monsters[..., 0].long()
+        hand = block(obs, 'hand')
+        hand_ids = hand[..., 0].long()
+        retain = cls[:, N.CLASS_RETAIN:N.CLASS_RETAIN + hand.size(1)]
+        hand_x = self.cards(hand_ids, hand[..., 1].long())
+        hand_x = hand_x + self.hand_numbers(scaled(torch.cat((hand[..., 2:], retain.unsqueeze(-1)), dim=-1)))
+        potion_ids = g[:, 17:22].long()
+        pots = self.potions(potion_ids)
+        orbs = cls[:, N.CLASS_ORBS:N.CLASS_ORBS + N.MAX_ORBS * N.ORB_W].reshape(-1, N.MAX_ORBS, N.ORB_W)
+        orb_pos = torch.arange(N.MAX_ORBS, device=obs.device).expand_as(orbs[..., 0])
+        orb_x = self.orb_id(orbs[..., 0].long()) + self.orb_numbers(scaled(torch.cat((orbs[..., 1:], orb_pos[..., None]), dim=-1)))
+
+        rooms, edges = public_map(obs)
+        map_valid = rooms > 0
+        nodes = (self.room_id(rooms) + self.map_edges(edges)) * map_valid.unsqueeze(-1)
+        dag_nodes, map_summary, map_token_valid = self._encode_map_dag(rooms, edges, nodes, map_valid, screen, g)
+
+        q = block(obs, 'choices')
+        qpos = torch.arange(q.size(1), device=obs.device).expand_as(q[..., 0])
+        # Each MAP_NODE choice receives its exact 15-layer DAG lookahead vector from dag_nodes!
+        choices, choice_valid = self.choice_encoding(q, screen, battle, g, dag_nodes, qpos)
+        choice_kinds = q[..., 0].long()
+
+        piles = []
+        for i, name in enumerate(('draw', 'discard', 'exhaust', 'deck')):
+            pile = block(obs, name)
+            cards = self.cards(pile[..., 0].long(), pile[..., 1].long())
+            cards = cards + self.pile_card_numbers(scaled(pile[..., 2:3]))
+            piles.append(self.pool(cards, pile[..., 0] > 0, 7 + i))
+        relic = block(obs, 'relics')
+        relic_x = self.relics(relic[..., 0].long()) + self.relic_counter(scaled(relic[..., 1:2]))
+        piles.append(self.pool(relic_x, relic[..., 0] > 0, 11))
+
+        core = (glob[:, None], player[:, None], enemy, hand_x, pots, orb_x, map_summary)
+        core = [x + self.type_embedding[i] for i, x in enumerate(core)]
+        valid = torch.cat((torch.ones_like(battle[:, None]), battle[:, None], monster_ids != 0,
+                           hand_ids != 0, potion_ids != 0, orb_pos < cls[:, 2:3],
+                           map_token_valid), dim=1)
         tokens = torch.cat((*core, choices + self.type_embedding[12], torch.stack(piles, dim=1)), dim=1)
         valid = torch.cat((valid, choice_valid, valid.new_ones((len(obs), len(piles)))), dim=1)
-        keep = valid.any(0)
-        context = self.encoder(tokens[:, keep], src_key_padding_mask=~valid[:, keep])
-        state = masked_mean(context, valid[:, keep]) + screen
+        decision = screen_emb + self.decision_task(scaled(g[:, 26:29]))
+        slots, state = self._context(tokens, valid, decision)
 
-        # Restore the native slots before gathering candidate sources and targets.
-        slots = context.new_zeros(tokens.shape)
-        slots[:, keep] = context
         sizes = [part.size(1) for part in core] + [choices.size(1), len(piles)]
-        _, _, enemy, hand, potions, _, _, choices, _ = slots.split(sizes, dim=1)
-        return state, battle, (enemy, hand, potions, choices, targets, potion_ids)
+        _, _, enemy_ctx, hand_ctx, pot_ctx, _, _, choice_ctx, _ = slots.split(sizes, dim=1)
+        return state, battle, (enemy_ctx, hand_ctx, pot_ctx, choice_ctx, hand[..., 4].bool(), potion_ids, choice_kinds)
 
     def forward(self, obs, mask, previews=None, practice=None):
         state, battle, entities = self.encode(obs, practice)
-        enemy, hand, potions, choices, hand_targets, potion_ids = entities
+        enemy, hand, potions, choices, hand_targets, potion_ids, choice_kinds = entities
         row, action = mask.nonzero(as_tuple=True)
         kind = self.action_kinds[action]
         play, drink, discard, choose = (kind == i for i in (0, 1, 2, 4))
@@ -84,17 +310,30 @@ class KaiwuPolicy(EntityPolicy):
         potion_slot = torch.where(drink, drink_slot, action - N.ACT_DISCARD).clamp(0, potions.size(1) - 1)
         choice_slot = (action - N.ACT_CHOOSE).clamp(0, choices.size(1) - 1)
 
-        source = torch.where(play[:, None], hand[row, hand_slot], self.no_reference)
+        no_ref = self.no_reference.to(state.dtype)
+        source = torch.where(play[:, None], hand[row, hand_slot], no_ref)
         source = torch.where((drink | discard)[:, None], potions[row, potion_slot], source)
         source = torch.where(choose[:, None], choices[row, choice_slot], source)
         targeted = ((play & hand_targets[row, hand_slot])
                     | (drink & battle[row] & self.potion_targeted[potion_ids[row, potion_slot]]))
-        target = torch.where(targeted[:, None], enemy[row, action % enemy.size(1)], self.no_reference)
-        action_features = self.action_kind(kind)
-        if self.preview_projection is not None:
+        target = torch.where(targeted[:, None], enemy[row, action % enemy.size(1)], no_ref)
+
+        ck = torch.where(choose, choice_kinds[row, choice_slot], 0)
+        action_features = self.action_kind(kind) + self.choice_action_kind(ck)
+        if self.preview_projection is not None and previews is not None:
             action_features = action_features + self.preview_projection(scaled(previews[row, action]))
-        keys = self.candidate(torch.cat((source, target, action_features), dim=-1))
+
+        key_raw = self.candidate(torch.cat((source, target, action_features.to(source.dtype)), dim=-1))
+        film = torch.where(battle[:, None], self.combat_film(state), self.macro_film(state))
+        gamma, beta = film.chunk(2, dim=-1)
+        keys = key_raw * (1.0 + gamma[row].to(key_raw.dtype)) + beta[row].to(key_raw.dtype)
+
         query = torch.where(battle[:, None], self.combat_actor(state), self.macro_actor(state))
-        scores = (query[row] * keys).sum(dim=-1) * self.logit_scale
-        logits = state.new_zeros(mask.shape).index_put((row, action), scores)
+        q_mh = query[row].view(-1, self.score_heads, self.score_dk)
+        k_mh = keys.view(-1, self.score_heads, self.score_dk)
+        head_scores = (q_mh * k_mh).sum(dim=-1) * self.score_scale
+        gate = torch.where(battle[:, None], self.combat_gate(state), self.macro_gate(state))
+        scores = (head_scores * gate[row].to(head_scores.dtype)).sum(dim=-1)
+
+        logits = state.new_zeros(mask.shape, dtype=scores.dtype).index_put((row, action), scores)
         return logits, self.value_heads(state, battle, practice)
