@@ -7,7 +7,7 @@ from sts_rl import RewardConfig, StsVecEnv, native as N
 from sts_rl.rewards import G_POTIONS, ROOM_BOSS, ROOM_ELITE, SMOKE_BOMB
 from sts_rl.vec import random_actions
 from .card_effects import CARD_EFFECT_NAMES
-from .model import BATTLE_COL, LAYOUT, EntityPolicy, distribution, public_map, scaled
+from .model import BATTLE_COL, LAYOUT, EntityPolicy, distribution, policy_action_mask, public_map, scaled
 from .train import Rollout, compute_dual_gae, compute_gae, summarize
 
 
@@ -248,6 +248,22 @@ def check_episode_metrics():
     assert summarize([before_boss, boss_lost, boss_won])['act1_boss_win_rate'] == 0.5
 
 
+def check_combat_selection_mask():
+    obs = np.zeros((4, N.OBS_SIZE), dtype=np.float32)
+    raw = np.zeros((4, N.N_ACTIONS), dtype=np.uint8)
+    obs[[0, 1, 3], BATTLE_COL] = 1
+    first, second, confirm = N.ACT_CHOOSE, N.ACT_CHOOSE + 1, N.ACT_CONFIRM
+    obs[:3, LAYOUT['choices'][0] + 3] = 1  # Selected in combat, ordinary option data outside combat.
+    raw[:, first] = 1
+    raw[0, confirm] = 1
+    raw[1, second] = 1
+
+    masked = policy_action_mask(obs, raw)
+    assert [np.flatnonzero(row).tolist() for row in masked] == [[confirm], [second], [first], [first]]
+    assert raw[:, first].all()
+    np.testing.assert_array_equal(policy_action_mask(obs[0], raw[0]), masked[0])
+
+
 def check_rollout(model):
     env = StsVecEnv(n=4, threads=1, max_steps=13, copy=False)
     obs, info = env.reset(seed=42)
@@ -378,6 +394,7 @@ def main():
     check_dual_gae()
     check_episode_metrics()
     check_progress_reward()
+    check_combat_selection_mask()
     check_rollout(model)
     model.eval()
     if getattr(N, 'ACTION_PREVIEW_VERSION', None) == 1:

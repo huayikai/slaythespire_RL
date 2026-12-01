@@ -35,6 +35,18 @@ def block(obs, name):
     return obs[:, start:start + rows * width].reshape(-1, rows, width)
 
 
+def policy_action_mask(obs, legal):
+    """Build combat selections by adding cards and confirming."""
+    start, rows, width = LAYOUT['choices']
+    picked = obs[..., start + 3:start + rows * width:width] == 1
+    in_battle = obs[..., BATTLE_COL:BATTLE_COL + 1] != 0
+    mask = legal.copy()
+    # Re-picking a selected card toggles it off in the simulator. Every ordered
+    # selection is reachable by adding only, and the native mask governs confirm.
+    mask[..., N.ACT_CHOOSE:N.ACT_CONFIRM] &= ~(in_battle & picked)
+    return mask
+
+
 def public_map(obs):
     nodes = block(obs, 'map').reshape(-1, 15, 7, 2).long()
     rooms = nodes[..., 0]

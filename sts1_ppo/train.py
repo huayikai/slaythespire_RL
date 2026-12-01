@@ -15,7 +15,8 @@ from torch.nn import functional as F
 
 from sts_rl import StsVecEnv, RewardConfig, native as N, run_seed
 from sts_rl.rewards import combat_hp_lost
-from .model import ACTION_PREVIEW_W, BATTLE_COL, LAYOUT, SCREEN, SCREEN_COL, build_model, distribution, env_signature
+from .model import (ACTION_PREVIEW_W, BATTLE_COL, LAYOUT, SCREEN, SCREEN_COL,
+                    build_model, distribution, env_signature, policy_action_mask)
 
 
 def as_tensor(x, device):
@@ -97,7 +98,7 @@ class Rollout:
         for t in range(len(self.obs)):
             # copy=False lets native buffers be reused. Snapshot before env.step().
             self.obs[t] = obs
-            self.masks[t] = mask
+            self.masks[t] = policy_action_mask(self.obs[t], mask)
             mask_t = as_tensor(self.masks[t], device)
             previews = None
             if self.previews is not None:
@@ -123,21 +124,23 @@ class Rollout:
                 from .paper_losses import record_combat_step
                 record_combat_step(self, t, obs, info['final_obs'], env.native.won)
             if trunc.any():
-                final = as_tensor(info['final_obs'][trunc], device)
+                final_obs = info['final_obs'][trunc]
                 mode = None if self.practice is None else as_tensor(self.practice[t, trunc], device)
                 tail = {}
                 if self.privileged is not None:
-                    tail = {'mask': as_tensor(env.native.final_critic_mask[trunc], device),
+                    final_mask = policy_action_mask(final_obs, env.native.final_critic_mask[trunc])
+                    tail = {'mask': as_tensor(final_mask, device),
                             'privileged': as_tensor(env.native.critic_inputs(final=True)[trunc], device)}
                     if self.previews is not None:
                         tail['previews'] = as_tensor(env.native.final_critic_previews[trunc], device)
-                self.trunc_values[t, trunc] = model.value(final, mode, **tail).cpu().numpy()
+                self.trunc_values[t, trunc] = model.value(as_tensor(final_obs, device), mode, **tail).cpu().numpy()
             mask = info['mask']
             episodes.extend(info['episodes'])
         mode = None if self.practice is None else as_tensor(env.practice_mask(), device)
         tail = {}
         if self.privileged is not None:
-            tail = {'mask': as_tensor(mask, device), 'privileged': as_tensor(env.native.critic_inputs(), device)}
+            tail = {'mask': as_tensor(policy_action_mask(obs, mask), device),
+                    'privileged': as_tensor(env.native.critic_inputs(), device)}
             if self.previews is not None:
                 tail['previews'] = as_tensor(env.action_previews(), device)
         return obs, mask, model.value(as_tensor(obs, device), mode, **tail).cpu().numpy(), episodes
@@ -339,7 +342,7 @@ def evaluate(model, cfg, episodes, seed, device):
         active = np.ones(n, dtype=bool)
         pending = n
         while pending:
-            mask = as_tensor(info['mask'], device).bool()
+            mask = as_tensor(policy_action_mask(obs, info['mask']), device).bool()
             preview = as_tensor(env.action_previews(), device) if getattr(cfg, 'action_preview', False) else None
             logits, _ = model(as_tensor(obs, device), mask, preview)
             actions = logits.masked_fill(~mask, -torch.inf).argmax(dim=1).cpu().numpy()

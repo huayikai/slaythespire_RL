@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
+from sts1_ppo.model import policy_action_mask
 from sts1_ppo.train import load_checkpoint
 from sts_rl import describe_action, native
 from sts_rl.seeds import seed_string
@@ -44,7 +45,7 @@ class Policy:
     @torch.inference_mode()
     def advise(self, env, count=3):
         obs = env.observe()
-        mask = torch.from_numpy(env.mask().astype(bool))[None]
+        mask = torch.from_numpy(policy_action_mask(obs, env.mask())).bool()[None]
         if not mask.any():
             raise SimStop('当前状态没有合法的模型动作。')
         preview = torch.from_numpy(env.action_previews())[None] if self.preview else None
