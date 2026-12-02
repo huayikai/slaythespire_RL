@@ -761,8 +761,14 @@ def parse_args(argv=None):
         if cfg.progress_reward:
             cfg.reward = RewardConfig(win=1.0, heart=1.0, floor=0.0,
                                       gold_earned=0.0001, progress_score=0.002, combat_hp_loss=0.002).to_dict()
+        elif cfg.alpha_reward:
+            use_alpha_reward = True
+            cfg.reward = RewardConfig.alphadefect(act1_boss=cfg.act1_boss_reward, heart=2.0).to_dict()
         elif isinstance(cfg.reward, dict):
-            cfg.reward = RewardConfig(**cfg.reward).to_dict()
+            reward_dict = dict(cfg.reward)
+            if cfg.init_from and state is not None and cfg.act1_boss_reward != saved.get('act1_boss_reward', 0.5):
+                reward_dict['act1_boss'] = cfg.act1_boss_reward
+            cfg.reward = RewardConfig(**reward_dict).to_dict()
         elif cfg.reward is not None:
             overrides = json.loads(cfg.reward)
             if not isinstance(overrides, dict) or any(type(v) not in (int, float) or not np.isfinite(v) for v in overrides.values()):
