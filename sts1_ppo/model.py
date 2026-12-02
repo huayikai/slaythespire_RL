@@ -41,6 +41,12 @@ TRADEOFF_RELIC_NAMES = frozenset({
     'Neows Lament', 'Circlet', 'Red Circlet', 'Invalid',
 })
 CURSED_KEY_ID = N.RELIC_NAMES.index('Cursed Key') + 1
+DREAM_CATCHER_ID = N.RELIC_NAMES.index('Dream Catcher') + 1
+MARK_OF_THE_BLOOM_ID = N.RELIC_NAMES.index('Mark Of The Bloom') + 1
+# Block campfire Rest when HP is already >= 85% of max HP (or Mark Of The Bloom is held)
+# and another productive campfire option (Smith/Recall/Lift/Toke/Dig) is available,
+# unless Dream Catcher makes resting yield a card reward.
+REST_HIGH_HP_RATIO = 0.85
 _NO_DOWNSIDE_RELIC = np.array(
     [False] + [name not in TRADEOFF_RELIC_NAMES for name in N.RELIC_NAMES],
     dtype=np.bool_,
@@ -82,7 +88,8 @@ def policy_action_mask(obs, legal):
 
     # 1) TREASURE room: always open free chest unless player holds Cursed Key.
     r_start, r_rows, r_width = LAYOUT['relics']
-    has_cursed_key = (obs[..., r_start:r_start + r_rows * r_width:r_width] == CURSED_KEY_ID).any(axis=-1)
+    relic_ids = obs[..., r_start:r_start + r_rows * r_width:r_width]
+    has_cursed_key = (relic_ids == CURSED_KEY_ID).any(axis=-1)
     open_chest = choices & (kinds == CHOICE['OPEN_CHEST'])
     force_chest = (screen == SCREEN['TREASURE']) & (~has_cursed_key) & open_chest.any(axis=-1)
     if np.any(force_chest):
@@ -102,6 +109,31 @@ def policy_action_mask(obs, legal):
         forced = np.zeros_like(mask)
         forced[..., N.ACT_CHOOSE:N.ACT_CONFIRM] = free_pickup
         mask = np.where(force_reward[..., None], forced, mask)
+        choices = mask[..., N.ACT_CHOOSE:N.ACT_CONFIRM]
+
+    # 3) REST screen: disallow wasteful resting when HP is already abundant (>= REST_HIGH_HP_RATIO)
+    #    or Mark Of The Bloom prevents healing, as long as another productive campfire option
+    #    (Smith=1, Recall=2, Lift=3, Toke=4, Dig=5) is legal and Dream Catcher is not held.
+    is_rest_screen = screen == SCREEN['REST']
+    if np.any(is_rest_screen):
+        is_rest_opt = choices & (kinds == CHOICE['REST_OPTION'])
+        rest_heal = is_rest_opt & (cids == 0)
+        other_productive = is_rest_opt & (cids >= 1) & (cids <= 5)
+        hp = obs[..., LAYOUT['global'][0]]
+        max_hp = np.maximum(obs[..., LAYOUT['global'][0] + 1], 1.0)
+        has_dream_catcher = (relic_ids == DREAM_CATCHER_ID).any(axis=-1)
+        has_bloom = (relic_ids == MARK_OF_THE_BLOOM_ID).any(axis=-1)
+        block_rest = (
+            is_rest_screen
+            & (~has_dream_catcher)
+            & ((hp >= max_hp * REST_HIGH_HP_RATIO) | has_bloom)
+            & rest_heal.any(axis=-1)
+            & other_productive.any(axis=-1)
+        )
+        if np.any(block_rest):
+            mask[..., N.ACT_CHOOSE:N.ACT_CONFIRM] = np.where(
+                block_rest[..., None], choices & (~rest_heal), choices
+            )
     return mask
 
 

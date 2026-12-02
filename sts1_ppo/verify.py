@@ -7,7 +7,8 @@ from sts_rl import RewardConfig, StsVecEnv, native as N
 from sts_rl.rewards import G_POTIONS, ROOM_BOSS, ROOM_ELITE, SMOKE_BOMB
 from sts_rl.vec import random_actions
 from .card_effects import CARD_EFFECT_NAMES
-from .model import BATTLE_COL, LAYOUT, EntityPolicy, distribution, policy_action_mask, public_map, scaled
+from .model import (BATTLE_COL, CHOICE, DREAM_CATCHER_ID, LAYOUT, MARK_OF_THE_BLOOM_ID,
+                    SCREEN, SCREEN_COL, EntityPolicy, distribution, policy_action_mask, public_map, scaled)
 from .train import (ModelEMA, Rollout, build_optimizers, compute_dual_gae, compute_gae,
                     guarded_step, normalize_advantage_groups, summarize)
 
@@ -311,6 +312,54 @@ def check_combat_selection_mask():
     np.testing.assert_array_equal(policy_action_mask(obs[0], raw[0]), masked[0])
 
 
+def check_rest_mask():
+    obs = np.zeros((6, N.OBS_SIZE), dtype=np.float32)
+    raw = np.zeros((6, N.N_ACTIONS), dtype=np.uint8)
+    obs[:, SCREEN_COL] = SCREEN['REST']
+    obs[:, 1] = 80  # max_hp
+    c_off, _, c_w = LAYOUT['choices']
+    r_off, _, _ = LAYOUT['relics']
+    rest_a, smith_a, lift_a = N.ACT_CHOOSE, N.ACT_CHOOSE + 1, N.ACT_CHOOSE + 3
+
+    for i in range(6):
+        obs[i, c_off + 0 * c_w] = CHOICE['REST_OPTION']
+        obs[i, c_off + 0 * c_w + 1] = 0  # rest
+        raw[i, rest_a] = 1
+        if i != 5:
+            obs[i, c_off + 1 * c_w] = CHOICE['REST_OPTION']
+            obs[i, c_off + 1 * c_w + 1] = 1  # smith
+            raw[i, smith_a] = 1
+
+    # 0: high HP (74/80 >= 85%) -> block rest
+    obs[0, 0] = 74
+    # 1: full HP (80/80) with smith + lift -> block rest, keep smith & lift
+    obs[1, 0] = 80
+    obs[1, c_off + 3 * c_w] = CHOICE['REST_OPTION']
+    obs[1, c_off + 3 * c_w + 1] = 3  # lift
+    raw[1, lift_a] = 1
+    # 2: low HP (50/80 < 85%) -> allow rest + smith
+    obs[2, 0] = 50
+    # 3: low HP (50/80) + Mark Of The Bloom -> block rest
+    obs[3, 0] = 50
+    obs[3, r_off] = MARK_OF_THE_BLOOM_ID
+    # 4: full HP (80/80) + Dream Catcher -> allow rest + smith
+    obs[4, 0] = 80
+    obs[4, r_off] = DREAM_CATCHER_ID
+    # 5: full HP (80/80) with ONLY rest (e.g. Fusion Hammer) -> keep rest
+    obs[5, 0] = 80
+
+    masked = policy_action_mask(obs, raw)
+    assert [np.flatnonzero(row).tolist() for row in masked] == [
+        [smith_a],
+        [smith_a, lift_a],
+        [rest_a, smith_a],
+        [smith_a],
+        [rest_a, smith_a],
+        [rest_a],
+    ]
+    np.testing.assert_array_equal(policy_action_mask(obs[0], raw[0]), masked[0])
+
+
 def check_rollout(model):
     env = StsVecEnv(n=4, threads=1, max_steps=13, copy=False)
     obs, info = env.reset(seed=42)
@@ -483,6 +532,7 @@ def main():
     check_progress_reward()
     check_anti_stall()
     check_combat_selection_mask()
+    check_rest_mask()
     check_rollout(model)
     model.eval()
     if getattr(N, 'ACTION_PREVIEW_VERSION', None) == 2:
