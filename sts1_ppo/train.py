@@ -499,8 +499,18 @@ def make_env(cfg, n, training=False):
 
 
 def model_from_config(cfg):
+    if cfg.model == 'kaiwu_dag_film_qk':
+        from experiments.kaiwu_sts1.model import KaiwuPolicy
+        model = KaiwuPolicy(
+            d=cfg.d_model, layers=cfg.layers, heads=cfg.heads,
+            action_preview=getattr(cfg, 'action_preview', True),
+            practice=bool(getattr(cfg, 'practice_fraction', 0.0)),
+            score_heads=getattr(cfg, 'score_heads', 8),
+        )
+        model.practice_critic = None
+        return model
     return build_model(
-        cfg.model, cfg.d_model, cfg.layers, cfg.heads, cfg.content_prior,
+        cfg.model, cfg.d_model, cfg.layers, cfg.heads, getattr(cfg, 'content_prior', True),
         getattr(cfg, 'action_preview', False), getattr(cfg, 'practice_mode_embedding', False),
         cfg.character,
         recycle=getattr(cfg, 'recycle', False),

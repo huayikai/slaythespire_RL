@@ -30,7 +30,7 @@ class Advice:
 class Policy:
     def __init__(self, path):
         try:
-            self.model, self.config, self.step = load_checkpoint(path, torch.device('cpu'))
+            self.model, self.config, self.step = load_checkpoint(path, torch.device('cpu'), use_ema=True)
         except Exception as exc:
             raise ValueError('无法加载检查点，请确认它来自当前版本的训练环境。') from exc
         self.model.eval()

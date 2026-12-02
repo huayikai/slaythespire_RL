@@ -19,6 +19,33 @@ BATTLE_COL = LAYOUT['global'][0] + 7
 SCREEN_COL = LAYOUT['global'][0] + 6
 ACTION_PREVIEW_W = 11
 
+# Relics with genuine downsides, deck/hand/pool/route trade-offs, or special choice semantics:
+# the policy keeps full freedom (including SKIP) whenever any of these appear on REWARDS.
+TRADEOFF_RELIC_NAMES = frozenset({
+    # Act 2 Cursed Tome books & event trade-off / negative relics
+    'Necronomicon', 'Enchiridion', 'Nilrys Codex',
+    'Mark Of The Bloom', 'Gremlin Visage', 'Nloths Hungry Face',
+    'Spirit Poop', 'Mutagenic Strength', 'Warped Tongs',
+    # Deck / hand / exhaust / ?-room / pool-altering relics
+    'Dead Branch', 'Bottled Flame', 'Bottled Lightning', 'Bottled Tornado',
+    'Juzu Bracelet', 'Tiny Chest', 'Ninja Scroll', 'Strange Spoon',
+    'Brimstone', 'Prismatic Shard', 'Runic Capacitor',
+    # Boss relics (handled on BOSS_RELIC screen; never auto-forced if seen on REWARDS)
+    'Astrolabe', 'Black Blood', 'Black Star', 'Busted Crown', 'Calling Bell',
+    'Coffee Dripper', 'Cursed Key', 'Ectoplasm', 'Empty Cage', 'Frozen Core',
+    'Fusion Hammer', 'Holy Water', 'Hovering Kite', 'Inserter', 'Mark Of Pain',
+    'Nuclear Battery', 'Pandoras Box', 'Philosophers Stone', 'Ring Of The Serpent',
+    'Runic Cube', 'Runic Dome', 'Runic Pyramid', 'Sacred Bark', 'Slavers Collar',
+    'Snecko Eye', 'Sozu', 'Tiny House', 'Velvet Choker', 'Violet Lotus', 'Wrist Blade',
+    # Edge / sentinel entries
+    'Neows Lament', 'Circlet', 'Red Circlet', 'Invalid',
+})
+CURSED_KEY_ID = N.RELIC_NAMES.index('Cursed Key') + 1
+_NO_DOWNSIDE_RELIC = np.array(
+    [False] + [name not in TRADEOFF_RELIC_NAMES for name in N.RELIC_NAMES],
+    dtype=np.bool_,
+)
+
 
 def env_signature():
     if N.OBS_VERSION != 5 or N.N_ACTIONS != 146:
@@ -37,7 +64,7 @@ def block(obs, name):
 
 
 def policy_action_mask(obs, legal):
-    """Build combat selections by adding cards and confirming."""
+    """Build combat selections by adding cards, and prioritize free chests/gold/no-downside relics."""
     start, rows, width = LAYOUT['choices']
     picked = obs[..., start + 3:start + rows * width:width] == 1
     in_battle = obs[..., BATTLE_COL:BATTLE_COL + 1] != 0
@@ -45,6 +72,36 @@ def policy_action_mask(obs, legal):
     # Re-picking a selected card toggles it off in the simulator. Every ordered
     # selection is reachable by adding only, and the native mask governs confirm.
     mask[..., N.ACT_CHOOSE:N.ACT_CONFIRM] &= ~(in_battle & picked)
+
+    # Free out-of-combat pickups (AlphaDefect #68/#162): claim strictly positive rewards
+    # before deciding cards/potions/skip, without changing the native C++ action space.
+    screen = obs[..., SCREEN_COL]
+    choices = mask[..., N.ACT_CHOOSE:N.ACT_CONFIRM]
+    kinds = obs[..., start:start + rows * width:width].astype(np.int64)
+    cids = np.clip(obs[..., start + 1:start + rows * width:width].astype(np.int64), 0, len(N.RELIC_NAMES))
+
+    # 1) TREASURE room: always open free chest unless player holds Cursed Key.
+    r_start, r_rows, r_width = LAYOUT['relics']
+    has_cursed_key = (obs[..., r_start:r_start + r_rows * r_width:r_width] == CURSED_KEY_ID).any(axis=-1)
+    open_chest = choices & (kinds == CHOICE['OPEN_CHEST'])
+    force_chest = (screen == SCREEN['TREASURE']) & (~has_cursed_key) & open_chest.any(axis=-1)
+    if np.any(force_chest):
+        forced = np.zeros_like(mask)
+        forced[..., N.ACT_CHOOSE:N.ACT_CONFIRM] = open_chest
+        mask = np.where(force_chest[..., None], forced, mask)
+        choices = mask[..., N.ACT_CHOOSE:N.ACT_CONFIRM]
+
+    # 2) REWARDS screen: prioritize GOLD and no-downside RELICs before cards/potions/skip.
+    #    When Sapphire Key (CHOICE['KEY']) is present, keep Relic vs Key choice unconstrained.
+    has_key = (choices & (kinds == CHOICE['KEY'])).any(axis=-1)
+    free_gold = choices & (kinds == CHOICE['GOLD'])
+    free_relic = choices & (kinds == CHOICE['RELIC']) & _NO_DOWNSIDE_RELIC[cids] & (~has_key[..., None])
+    free_pickup = free_gold | free_relic
+    force_reward = (screen == SCREEN['REWARDS']) & free_pickup.any(axis=-1)
+    if np.any(force_reward):
+        forced = np.zeros_like(mask)
+        forced[..., N.ACT_CHOOSE:N.ACT_CONFIRM] = free_pickup
+        mask = np.where(force_reward[..., None], forced, mask)
     return mask
 
 
