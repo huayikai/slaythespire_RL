@@ -766,7 +766,10 @@ def parse_args(argv=None):
             cfg.reward = RewardConfig.alphadefect(act1_boss=cfg.act1_boss_reward, heart=2.0).to_dict()
         elif isinstance(cfg.reward, dict):
             reward_dict = dict(cfg.reward)
-            if cfg.init_from and state is not None and cfg.act1_boss_reward != saved.get('act1_boss_reward', 0.5):
+            if cfg.init_from and state is not None and (
+                cfg.act1_boss_reward != saved.get('act1_boss_reward', 0.5)
+                or (reward_dict.get('act1_boss', 0.0) > 0 and reward_dict['act1_boss'] != cfg.act1_boss_reward)
+            ):
                 reward_dict['act1_boss'] = cfg.act1_boss_reward
             cfg.reward = RewardConfig(**reward_dict).to_dict()
         elif cfg.reward is not None:
