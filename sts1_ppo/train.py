@@ -4,6 +4,7 @@ import argparse
 from collections import deque
 from contextlib import nullcontext
 from copy import deepcopy
+from dataclasses import replace
 import json
 from math import ceil
 from pathlib import Path
@@ -588,6 +589,12 @@ def parse_args(argv=None):
                         help='Legacy progress_score + combat_hp_loss + gold_earned shaping')
     p.add_argument('--act1-boss-reward', type=float, default=0.5,
                    help='Act 1 boss milestone under --alpha-reward (0.5 at start, 0.1 once Act 1 boss >90%)')
+    p.add_argument('--key-reward', type=float, default=0.0,
+                   help='Per-key milestone under --alpha-reward (e.g. 0.1 during Heart Stage 1)')
+    p.add_argument('--act4-reward', type=float, default=0.0,
+                   help='Act 4 entry milestone under --alpha-reward (e.g. 0.5 during Heart Stage 1)')
+    p.add_argument('--heart-reward', type=float, default=2.0,
+                   help='Heart kill milestone under --alpha-reward (default 2.0)')
 
     p.add_argument('--num-envs', type=int, default=64)
     p.add_argument('--combat-practice', action=argparse.BooleanOptionalAction, default=False,
@@ -689,7 +696,7 @@ def parse_args(argv=None):
             'practice_net_hp_coef', 'practice_hp_loss_coef', 'target_kl', 'loop_cut', 'stall_turns',
             'eval_stall_turns', 'recycle', 'future_head', 'privileged', 'hl_detach', 'hl_coef', 'aux_coef',
             'fh_coef', 'optimizer', 'muon_lr', 'fh_lr', 'ema_decay', 'fight_end_center', 'grad_accum',
-            'bf16', 'compile', 'act1_boss_reward', 'tensorboard',
+            'bf16', 'compile', 'act1_boss_reward', 'key_reward', 'act4_reward', 'heart_reward', 'tensorboard',
         )
         saved = {**{key: p.get_default(key) for key in new_defaults}, **state['config']}
         local = {'out', 'resume', 'init_from'}
@@ -743,6 +750,8 @@ def parse_args(argv=None):
     if not (all(0 <= x <= 1 for x in (cfg.gamma, cfg.gae_lambda, cfg.macro_gae_lambda)) and 0 < cfg.clip < 1):
         p.error('gamma and both GAE lambdas must be in [0, 1], and clip in (0, 1)')
     for name, minimum, inclusive in (('lr', 0, False), ('fh_lr', 0, False), ('max_grad_norm', 0, False),
+                                     ('act1_boss_reward', 0, True), ('key_reward', 0, True),
+                                     ('act4_reward', 0, True), ('heart_reward', 0, True),
                                      ('entropy_coef', 0, True), ('macro_entropy_coef', 0, True),
                                      ('value_coef', 0, True), ('hl_coef', 0, True), ('aux_coef', 0, True),
                                      ('fh_coef', 0, True)):
@@ -763,14 +772,25 @@ def parse_args(argv=None):
                                       gold_earned=0.0001, progress_score=0.002, combat_hp_loss=0.002).to_dict()
         elif cfg.alpha_reward:
             use_alpha_reward = True
-            cfg.reward = RewardConfig.alphadefect(act1_boss=cfg.act1_boss_reward, heart=2.0).to_dict()
+            cfg.reward = replace(
+                RewardConfig.alphadefect(act1_boss=cfg.act1_boss_reward, heart=cfg.heart_reward),
+                key=cfg.key_reward,
+                act4=cfg.act4_reward,
+            ).to_dict()
         elif isinstance(cfg.reward, dict):
             reward_dict = dict(cfg.reward)
-            if cfg.init_from and state is not None and (
-                cfg.act1_boss_reward != saved.get('act1_boss_reward', 0.5)
-                or (reward_dict.get('act1_boss', 0.0) > 0 and reward_dict['act1_boss'] != cfg.act1_boss_reward)
-            ):
-                reward_dict['act1_boss'] = cfg.act1_boss_reward
+            if cfg.init_from and state is not None:
+                if (
+                    cfg.act1_boss_reward != saved.get('act1_boss_reward', 0.5)
+                    or (reward_dict.get('act1_boss', 0.0) > 0 and reward_dict['act1_boss'] != cfg.act1_boss_reward)
+                ):
+                    reward_dict['act1_boss'] = cfg.act1_boss_reward
+                for field, flag, fallback in (('key', 'key_reward', 0.0),
+                                              ('act4', 'act4_reward', 0.0),
+                                              ('heart', 'heart_reward', 2.0)):
+                    val = getattr(cfg, flag)
+                    if val != saved.get(flag, fallback):
+                        reward_dict[field] = val
             cfg.reward = RewardConfig(**reward_dict).to_dict()
         elif cfg.reward is not None:
             overrides = json.loads(cfg.reward)
@@ -779,7 +799,11 @@ def parse_args(argv=None):
             cfg.reward = RewardConfig(**overrides).to_dict()
         else:
             use_alpha_reward = True
-            cfg.reward = RewardConfig.alphadefect(act1_boss=cfg.act1_boss_reward, heart=2.0).to_dict()
+            cfg.reward = replace(
+                RewardConfig.alphadefect(act1_boss=cfg.act1_boss_reward, heart=cfg.heart_reward),
+                key=cfg.key_reward,
+                act4=cfg.act4_reward,
+            ).to_dict()
     except (TypeError, ValueError) as exc:
         p.error(f'--reward: {exc}')
 

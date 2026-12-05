@@ -38,6 +38,9 @@ def make_env(cfg, n, training=False):
         max_steps=cfg.max_episode_steps,
         final_act=cfg.final_act,
         act1_boss_reward=cfg.act1_boss_reward,
+        key_reward=cfg.key_reward,
+        act4_reward=cfg.act4_reward,
+        heart_reward=cfg.heart_reward,
         loop_cut=cfg.loop_cut,
         stall_turns=cfg.stall_turns if training else cfg.eval_stall_turns,
         copy=False,
@@ -117,6 +120,9 @@ def parse_args(argv):
     p.add_argument('--ascension', type=int, choices=range(21), default=0)
     p.add_argument('--final-act', action=argparse.BooleanOptionalAction, default=False)
     p.add_argument('--act1-boss-reward', type=float, default=0.5)
+    p.add_argument('--key-reward', type=float, default=0.0)
+    p.add_argument('--act4-reward', type=float, default=0.0)
+    p.add_argument('--heart-reward', type=float, default=2.0)
 
     p.add_argument('--num-envs', type=int, default=64)
     p.add_argument('--env-threads', type=int, default=8)
@@ -205,8 +211,10 @@ def parse_args(argv):
         p.error('--ema-decay must be in [0, 1)')
     if cfg.stall_turns < 0 or cfg.eval_stall_turns < 0:
         p.error('--stall-turns and --eval-stall-turns must be nonnegative')
-    if any(not np.isfinite(value) or value < 0 for value in (cfg.value_coef, cfg.entropy_coef, cfg.macro_entropy_coef)):
-        p.error('value and entropy coefficients must be nonnegative and finite')
+    if any(not np.isfinite(value) or value < 0 for value in (
+            cfg.act1_boss_reward, cfg.key_reward, cfg.act4_reward, cfg.heart_reward,
+            cfg.value_coef, cfg.entropy_coef, cfg.macro_entropy_coef)):
+        p.error('reward, value and entropy coefficients must be nonnegative and finite')
     if cfg.muon_lr is None:
         cfg.muon_lr = 2.0 * cfg.lr
     elif not np.isfinite(cfg.muon_lr) or cfg.muon_lr <= 0:
