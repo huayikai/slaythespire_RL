@@ -72,7 +72,7 @@ class Game:
         env.update(
             STS_POLICY_LIVE_HUD=str(self.work / 'hud.txt'),
             STS_POLICY_LIVE_WORK=str(self.work),
-            STS_RECORDER_PLAYTIME='0',
+            STS_RECORDER_PLAYTIME='1000',
             STS_RECORDER_SITES=str(self.env_repo / 'oracle/recorder/unseeded_sites.txt'),
         )
         config = self.work / 'local/ModTheSpire'

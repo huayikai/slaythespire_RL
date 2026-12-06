@@ -127,7 +127,7 @@ class Mirror:
         self.cm = CMAdapter(sections=('run', 'combat'))
         try:
             self.cm.reset({'seed': self.seed_text, 'ascension': self.asc, 'character': self.character,
-                           'final_act': policy.final_act, 'playtime': 'frozen_0'})
+                           'final_act': policy.final_act, 'playtime': 1000})
             self.cm.step(self.start_command)
         except BaseException:
             self.close()
