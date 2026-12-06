@@ -17,13 +17,14 @@ from sts1_ppo.model import BATTLE_COL, LAYOUT, SCREEN, SCREEN_COL, policy_action
 from sts1_ppo.train import (ModelEMA, Rollout, as_tensor, build_optimizers, checkpoint,
                             optimize, read_checkpoint, resolve_device, summarize, write_scalars)
 
-from .model import KaiwuPolicy
+from .model import KaiwuPolicy, load_kaiwu_weights
 from .rewards import AlphaDefectEnv
 
 
 MODEL = 'kaiwu_dag_film_qk'
 LOCKED_CONFIG = ('seed', 'character', 'ascension', 'final_act', 'd_model', 'layers', 'heads',
-                 'score_heads', 'action_preview', 'practice_fraction', 'num_envs',
+                 'score_heads', 'action_preview', 'paper_heads', 'future_head', 'privileged',
+                 'hl_detach', 'practice_fraction', 'num_envs',
                  'max_episode_steps', 'gamma', 'gae_lambda', 'dual_gae', 'macro_gae_lambda')
 
 
@@ -38,6 +39,7 @@ def make_env(cfg, n, training=False):
         max_steps=cfg.max_episode_steps,
         final_act=cfg.final_act,
         act1_boss_reward=cfg.act1_boss_reward,
+        win_reward=cfg.win_reward,
         key_reward=cfg.key_reward,
         act4_reward=cfg.act4_reward,
         heart_reward=cfg.heart_reward,
@@ -120,6 +122,7 @@ def parse_args(argv):
     p.add_argument('--ascension', type=int, choices=range(21), default=0)
     p.add_argument('--final-act', action=argparse.BooleanOptionalAction, default=False)
     p.add_argument('--act1-boss-reward', type=float, default=0.5)
+    p.add_argument('--win-reward', type=float, default=2.0)
     p.add_argument('--key-reward', type=float, default=0.0)
     p.add_argument('--act4-reward', type=float, default=0.0)
     p.add_argument('--heart-reward', type=float, default=2.0)
@@ -137,6 +140,16 @@ def parse_args(argv):
     p.add_argument('--heads', type=int, default=4)
     p.add_argument('--score-heads', type=int, default=8)
     p.add_argument('--action-preview', action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument('--paper-heads', action=argparse.BooleanOptionalAction, default=True,
+                   help='Enable privileged critic + HL-Gauss value + combat outcome auxiliary heads')
+    p.add_argument('--privileged', action=argparse.BooleanOptionalAction, default=True,
+                   help='Provide privileged critic inputs during training when --paper-heads is enabled')
+    p.add_argument('--future-head', action=argparse.BooleanOptionalAction, default=True,
+                   help='Enable 12-step candidate future readout head (requires --paper-heads)')
+    p.add_argument('--hl-detach', action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument('--hl-coef', type=float, default=0.1)
+    p.add_argument('--aux-coef', type=float, default=0.25)
+    p.add_argument('--fh-coef', type=float, default=0.05)
 
     p.add_argument('--practice-fraction', type=float, default=0.5)
     p.add_argument('--practice-boss-fraction', type=float, default=0.20)
@@ -150,6 +163,7 @@ def parse_args(argv):
     p.add_argument('--optimizer', choices=('adam', 'muon'), default='muon')
     p.add_argument('--lr', type=float, default=3e-4)
     p.add_argument('--muon-lr', type=float, default=None)
+    p.add_argument('--fh-lr', type=float, default=1e-4)
     p.add_argument('--ema-decay', type=float, default=0.999)
     p.add_argument('--gamma', type=float, default=1.0)
     p.add_argument('--gae-lambda', type=float, default=0.95)
@@ -178,6 +192,10 @@ def parse_args(argv):
         if head.init_from:
             skip.add('total_steps')
         defaults = {key: value for key, value in saved['config'].items() if key not in skip}
+        if head.resume and 'paper_heads' not in saved['config']:
+            defaults.setdefault('paper_heads', False)
+            defaults.setdefault('future_head', False)
+            defaults.setdefault('privileged', False)
         p.set_defaults(**defaults)
     cfg = p.parse_args(argv)
     cfg.model = MODEL
@@ -194,7 +212,7 @@ def parse_args(argv):
 
     positive = ('total_steps', 'num_envs', 'env_threads', 'torch_threads', 'max_episode_steps', 'd_model',
                 'layers', 'heads', 'score_heads', 'rollout_steps', 'minibatch', 'grad_accum', 'epochs',
-                'lr', 'clip', 'target_kl', 'max_grad_norm', 'save_every', 'log_every')
+                'lr', 'fh_lr', 'clip', 'target_kl', 'max_grad_norm', 'save_every', 'log_every')
     if any(not np.isfinite(getattr(cfg, key)) or getattr(cfg, key) <= 0 for key in positive):
         p.error('step counts, sizes, learning rate and clipping limits must be positive and finite')
     if cfg.d_model < 2 or cfg.d_model % cfg.heads or cfg.d_model % cfg.score_heads:
@@ -212,9 +230,13 @@ def parse_args(argv):
     if cfg.stall_turns < 0 or cfg.eval_stall_turns < 0:
         p.error('--stall-turns and --eval-stall-turns must be nonnegative')
     if any(not np.isfinite(value) or value < 0 for value in (
-            cfg.act1_boss_reward, cfg.key_reward, cfg.act4_reward, cfg.heart_reward,
+            cfg.act1_boss_reward, cfg.win_reward, cfg.key_reward, cfg.act4_reward, cfg.heart_reward,
+            cfg.hl_coef, cfg.aux_coef, cfg.fh_coef,
             cfg.value_coef, cfg.entropy_coef, cfg.macro_entropy_coef)):
-        p.error('reward, value and entropy coefficients must be nonnegative and finite')
+        p.error('reward, aux, value and entropy coefficients must be nonnegative and finite')
+    if not cfg.paper_heads:
+        cfg.future_head = False
+        cfg.privileged = False
     if cfg.muon_lr is None:
         cfg.muon_lr = 2.0 * cfg.lr
     elif not np.isfinite(cfg.muon_lr) or cfg.muon_lr <= 0:
@@ -237,15 +259,15 @@ def main(argv=None):
     if cfg.practice_fraction:
         practice_slots = min(cfg.num_envs - 1, max(1, round(cfg.num_envs * cfg.practice_fraction)))
 
-    model = KaiwuPolicy(cfg.d_model, cfg.layers, cfg.heads, cfg.action_preview,
-                        bool(practice_slots), score_heads=cfg.score_heads).to(device)
+    model = KaiwuPolicy(
+        cfg.d_model, cfg.layers, cfg.heads, cfg.action_preview,
+        bool(practice_slots), score_heads=cfg.score_heads,
+        paper_heads=cfg.paper_heads, future_head=cfg.future_head, hl_detach=cfg.hl_detach,
+    ).to(device)
     if saved:
-        weights = saved['model'].copy()
-        if bool(practice_slots) and saved.get('practice_value') is not None:
-            weights.update({f'practice_critic.{key}': value for key, value in saved['practice_value'].items()})
-        elif bool(practice_slots):
-            weights.update({f'practice_critic.{key}': value for key, value in model.practice_critic.state_dict().items()})
-        model.load_state_dict(weights)
+        upgraded = load_kaiwu_weights(model, saved, bool(practice_slots), allow_upgrade=bool(cfg.init_from))
+        if upgraded:
+            print('Upgraded legacy Kaiwu checkpoint with zero-initialized privileged/auxiliary heads.', flush=True)
 
     optimizer, muon, fh_opt, own_clip = build_optimizers(model, cfg, device)
     ema = ModelEMA(model, decay=cfg.ema_decay) if cfg.ema_decay > 0 else None
@@ -260,6 +282,10 @@ def main(argv=None):
             group['lr'] = cfg.lr
         if muon is not None and saved.get('muon') is not None:
             muon.load_state_dict(saved['muon'])
+        if fh_opt is not None and saved.get('fh_opt') is not None:
+            fh_opt.load_state_dict(saved['fh_opt'])
+            for group in fh_opt.param_groups:
+                group['lr'] = cfg.fh_lr
         if ema is not None and saved.get('ema') is not None:
             ema.load_state_dict(saved['ema'], device)
         step, update, episodes_total = saved['step'], saved['update'], saved['episodes_total']
@@ -273,9 +299,12 @@ def main(argv=None):
 
     forward_fn = torch.compile(model, dynamic=True) if (cfg.compile and device.type == 'cuda') else model
     env = make_env(cfg, cfg.num_envs, training=True)
+    if cfg.paper_heads and cfg.privileged:
+        env.native.enable_critic_training()
     obs, info = env.reset(seed=run_seed(cfg.seed, step) if cfg.resume else cfg.seed)
     mask = info['mask']
-    batch = Rollout(cfg.rollout_steps, cfg.num_envs, cfg.action_preview, bool(practice_slots))
+    batch = Rollout(cfg.rollout_steps, cfg.num_envs, cfg.action_preview, bool(practice_slots),
+                    paper=cfg.paper_heads, use_privileged=cfg.privileged)
     out = Path(cfg.out)
     SummaryWriter = None
     if cfg.tensorboard:
@@ -283,7 +312,8 @@ def main(argv=None):
     out.mkdir(parents=True, exist_ok=False)
     (out / 'config.json').write_text(json.dumps(vars(cfg), indent=2), encoding='utf-8')
     print(f'{cfg.model} on {device}, {sum(p.numel() for p in model.parameters()):,} parameters'
-          f' (d={cfg.d_model}, L={cfg.layers}, score_heads={cfg.score_heads}, opt={cfg.optimizer},'
+          f' (d={cfg.d_model}, L={cfg.layers}, score_heads={cfg.score_heads}, paper={cfg.paper_heads},'
+          f' priv={cfg.privileged}, fh={cfg.future_head}, opt={cfg.optimizer},'
           f' ema={cfg.ema_decay}, bf16={cfg.bf16 and device.type == "cuda"})', flush=True)
 
     board = SummaryWriter(str(out / 'tensorboard'), flush_secs=10) if SummaryWriter is not None else nullcontext()

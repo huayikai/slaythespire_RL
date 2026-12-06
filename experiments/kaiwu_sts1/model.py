@@ -5,7 +5,7 @@ from torch import nn
 from sts_rl import native as N
 
 from sts1_ppo.model import CHOICE, EntityPolicy, LAYOUT, SCREEN, block, masked_mean, mlp, public_map, scaled
-from sts1_ppo.paper_model import AlphaDefectPolicy
+from sts1_ppo.paper_model import AlphaDefectPolicy, HL_BINS, RELIC_LOOKAHEAD
 
 
 ROOM_MONSTER = N.ROOM_NAMES.index('MONSTER') + 1
@@ -99,13 +99,18 @@ class KaiwuPolicy(EntityPolicy):
     pool = AlphaDefectPolicy.pool
     _attend_packed = AlphaDefectPolicy._attend_packed
     _context = AlphaDefectPolicy._context
+    _value_input = AlphaDefectPolicy._value_input
+    _value = AlphaDefectPolicy._value
 
-    def __init__(self, d=256, layers=4, heads=4, action_preview=True, practice=False, score_heads=8):
+    def __init__(self, d=256, layers=4, heads=4, action_preview=True, practice=False, score_heads=8,
+                 paper_heads=False, future_head=False, hl_detach=False):
         super().__init__(d, layers, heads, action_preview=action_preview, practice_mode_embedding=practice)
         self.heads = heads
         self.score_heads = score_heads if d % score_heads == 0 else heads
         self.score_dk = d // self.score_heads
         self.score_scale = self.score_dk ** -0.5
+        self.paper_heads = bool(paper_heads)
+        self.hl_detach = bool(hl_detach)
 
         # Match AlphaDefect's 4*d FFN width in Pre-LN Transformer.
         layer = nn.TransformerEncoderLayer(d, heads, 4 * d, dropout=0, batch_first=True, norm_first=True)
@@ -151,10 +156,54 @@ class KaiwuPolicy(EntityPolicy):
             nn.init.zeros_(gate.weight)
             nn.init.constant_(gate.bias, 1.0 / self.score_heads)
 
-        self.combat_value = mlp(d, 2 * d, 1)
-        self.macro_value = mlp(d, 2 * d, 1)
-        if practice:
-            self.practice_critic = mlp(d, 2 * d, 1)
+        self.future_readout = None
+        self.future_score = None
+        if self.paper_heads:
+            if getattr(N, 'CRITIC_INPUT_VERSION', None) != 3:
+                raise RuntimeError('Rebuild slaythespire_env for AlphaDefect critic input version 3')
+            self.combat_value = mlp(2 * d, 2 * d, 1)
+            self.macro_value = mlp(2 * d, 2 * d, 1)
+            if practice:
+                self.practice_critic = mlp(2 * d, 2 * d, 1)
+            self.combat_hl = mlp(2 * d, 2 * d, HL_BINS)
+            self.macro_hl = mlp(2 * d, 2 * d, HL_BINS)
+            self.combat_outcome = mlp(2 * d, 2 * d, 2)
+            for head in (self.combat_hl, self.macro_hl, self.combat_outcome):
+                nn.init.zeros_(head[-1].weight)
+                nn.init.zeros_(head[-1].bias)
+            edges = torch.linspace(-2.5, 9.0, HL_BINS + 1)
+            self.register_buffer('hl_edges', edges)
+            self.register_buffer('hl_centers', 0.5 * (edges[:-1] + edges[1:]))
+            self.register_buffer('hl_beta', torch.zeros(()))
+
+            self.priv_draw = nn.Linear(d, d)
+            self.priv_move = nn.Embedding(len(N.CRITIC_MOVE_NAMES), d, padding_idx=0)
+            self.priv_move_slot = nn.Embedding(N.CRITIC_INPUT_LAYOUT[1], d)
+            self.priv_move_out = nn.Linear(d, d, bias=False)
+            self.relic_pool_w = len(N.RELIC_NAMES)
+            self.future_enc_offset = 0
+            self.future_relic_offset = len(N.ENCOUNTER_NAMES)
+            n_future_slots = 12 + 5 * RELIC_LOOKAHEAD
+            self.future_content_id = nn.Embedding(self.future_relic_offset + self.relic_pool_w + 1, 64, padding_idx=0)
+            self.future_content_slot = nn.Embedding(n_future_slots, 32)
+            self.register_buffer('future_slots', torch.arange(n_future_slots), persistent=False)
+            self.future_content = mlp(96, d, d)
+            nn.init.zeros_(self.priv_draw.weight)
+            nn.init.zeros_(self.priv_draw.bias)
+            nn.init.zeros_(self.priv_move_out.weight)
+            nn.init.zeros_(self.future_content[-1].weight)
+            nn.init.zeros_(self.future_content[-1].bias)
+            if future_head:
+                self.future_readout = mlp(2 * d, d // 2, 5)
+                self.future_score = mlp(5, 32, 1)
+                self.register_buffer('future_target_std', torch.ones(5))
+                nn.init.zeros_(self.future_score[-1].weight)
+                nn.init.zeros_(self.future_score[-1].bias)
+        else:
+            self.combat_value = mlp(d, 2 * d, 1)
+            self.macro_value = mlp(d, 2 * d, 1)
+            if practice:
+                self.practice_critic = mlp(d, 2 * d, 1)
 
         self.register_buffer('action_kinds', torch.tensor([
             kind for kind, count in enumerate((N.ACT_POTION, N.ACT_DISCARD - N.ACT_POTION,
@@ -162,6 +211,29 @@ class KaiwuPolicy(EntityPolicy):
             for _ in range(count)
         ]), persistent=False)
         self._use_packed = hasattr(torch.nested, 'nested_tensor_from_jagged')
+
+    def future_head_params(self):
+        if self.future_readout is None:
+            return []
+        return list(self.future_readout.parameters()) + list(self.future_score.parameters())
+
+    def own_clip_groups(self):
+        if not self.paper_heads:
+            return None
+        groups = [
+            list(self.combat_hl.parameters()) + list(self.macro_hl.parameters()),
+            list(self.combat_outcome.parameters()),
+        ]
+        fh = self.future_head_params()
+        if fh:
+            groups.append(fh)
+        return groups
+
+    def value(self, obs, practice=None, *, mask=None, previews=None, privileged=None):
+        state, battle, _ = self.encode(obs, practice)
+        if self.paper_heads:
+            return self._value(self._value_input(state, obs, privileged), battle, practice)
+        return self.value_heads(state, battle, practice)
 
     def _encode_map_dag(self, rooms, edges, nodes, map_valid, screen, g):
         """Propagate full 15-row lookahead along real map edges on MAP frames; emit 1 compact summary token."""
@@ -299,7 +371,8 @@ class KaiwuPolicy(EntityPolicy):
         _, _, enemy_ctx, hand_ctx, pot_ctx, _, _, choice_ctx, _ = slots.split(sizes, dim=1)
         return state, battle, (enemy_ctx, hand_ctx, pot_ctx, choice_ctx, hand[..., 4].bool(), potion_ids, choice_kinds)
 
-    def forward(self, obs, mask, previews=None, practice=None):
+    def forward(self, obs, mask, previews=None, practice=None, privileged=None, training_heads=False):
+        mask = mask.bool()
         state, battle, entities = self.encode(obs, practice)
         enemy, hand, potions, choices, hand_targets, potion_ids, choice_kinds = entities
         row, action = mask.nonzero(as_tuple=True)
@@ -335,5 +408,61 @@ class KaiwuPolicy(EntityPolicy):
         gate = torch.where(battle[:, None], self.combat_gate(state), self.macro_gate(state))
         scores = (head_scores * gate[row].to(head_scores.dtype)).sum(dim=-1)
 
+        future = None
+        if self.future_readout is not None:
+            future = self.future_readout(torch.cat((keys, state[row].to(keys.dtype)), dim=-1))
+            correction = self.future_score(future.detach()).squeeze(-1).to(scores.dtype)
+            scores = scores + torch.where(battle[row], correction, torch.zeros_like(correction))
+
         logits = state.new_zeros(mask.shape, dtype=scores.dtype).index_put((row, action), scores)
+        if self.paper_heads:
+            value_input = self._value_input(state, obs, privileged)
+            value = self._value(value_input, battle, practice)
+            if training_heads:
+                hl_in = value_input.detach() if self.hl_detach else value_input
+                hl = torch.where(battle[:, None], self.combat_hl(hl_in), self.macro_hl(hl_in))
+                v_scalar = value
+                if float(self.hl_beta) > 0:
+                    v_hl = hl.float().softmax(-1) @ self.hl_centers
+                    value = value + self.hl_beta.to(value.dtype) * (v_hl.to(value.dtype) - value)
+                return logits, value, v_scalar, hl, self.combat_outcome(value_input), future, (row, action)
+            return logits, value
         return logits, self.value_heads(state, battle, practice)
+
+
+_UPGRADE_HEAD_PREFIXES = (
+    'combat_hl.', 'macro_hl.', 'hl_', 'combat_outcome.',
+    'priv_', 'future_content', 'future_readout.', 'future_score.', 'future_target_std',
+)
+
+
+def load_kaiwu_weights(model: KaiwuPolicy, saved: dict, practice_slots: bool, allow_upgrade: bool = False) -> bool:
+    """Load Kaiwu checkpoint weights, supporting lossless zero-init upgrade to paper_heads/future_head."""
+    weights = dict(saved['model'])
+    if practice_slots and saved.get('practice_value') is not None:
+        weights.update({f'practice_critic.{k}': v for k, v in saved['practice_value'].items()})
+    elif practice_slots and model.practice_critic is not None:
+        weights.update({f'practice_critic.{k}': v for k, v in model.practice_critic.state_dict().items()})
+
+    if not allow_upgrade:
+        model.load_state_dict(weights)
+        return False
+
+    target_sd = model.state_dict()
+    upgraded = False
+    for key in ('combat_value.0.weight', 'macro_value.0.weight', 'practice_critic.0.weight'):
+        if key in weights and key in target_sd:
+            src, dst = weights[key], target_sd[key]
+            if src.ndim == 2 and dst.ndim == 2 and src.shape[0] == dst.shape[0] and dst.shape[1] == 2 * src.shape[1]:
+                widened = torch.zeros_like(dst)
+                widened[:, :src.shape[1]] = src.to(device=dst.device, dtype=dst.dtype)
+                weights[key] = widened
+                upgraded = True
+
+    for key, val in target_sd.items():
+        if key not in weights and key.startswith(_UPGRADE_HEAD_PREFIXES):
+            weights[key] = val.detach().clone()
+            upgraded = True
+
+    model.load_state_dict(weights)
+    return upgraded

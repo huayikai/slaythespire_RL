@@ -502,11 +502,15 @@ def make_env(cfg, n, training=False):
 def model_from_config(cfg):
     if cfg.model == 'kaiwu_dag_film_qk':
         from experiments.kaiwu_sts1.model import KaiwuPolicy
+        paper_heads = bool(getattr(cfg, 'paper_heads', False))
         model = KaiwuPolicy(
             d=cfg.d_model, layers=cfg.layers, heads=cfg.heads,
             action_preview=getattr(cfg, 'action_preview', True),
             practice=bool(getattr(cfg, 'practice_fraction', 0.0)),
             score_heads=getattr(cfg, 'score_heads', 8),
+            paper_heads=paper_heads,
+            future_head=bool(getattr(cfg, 'future_head', False)) if paper_heads else False,
+            hl_detach=bool(getattr(cfg, 'hl_detach', False)),
         )
         model.practice_critic = None
         return model
@@ -589,6 +593,8 @@ def parse_args(argv=None):
                         help='Legacy progress_score + combat_hp_loss + gold_earned shaping')
     p.add_argument('--act1-boss-reward', type=float, default=0.5,
                    help='Act 1 boss milestone under --alpha-reward (0.5 at start, 0.1 once Act 1 boss >90%)')
+    p.add_argument('--win-reward', type=float, default=2.0,
+                   help='Act 3 win milestone under --alpha-reward (default 2.0; e.g. 0.5 under --final-act)')
     p.add_argument('--key-reward', type=float, default=0.0,
                    help='Per-key milestone under --alpha-reward (e.g. 0.1 during Heart Stage 1)')
     p.add_argument('--act4-reward', type=float, default=0.0,
@@ -696,7 +702,7 @@ def parse_args(argv=None):
             'practice_net_hp_coef', 'practice_hp_loss_coef', 'target_kl', 'loop_cut', 'stall_turns',
             'eval_stall_turns', 'recycle', 'future_head', 'privileged', 'hl_detach', 'hl_coef', 'aux_coef',
             'fh_coef', 'optimizer', 'muon_lr', 'fh_lr', 'ema_decay', 'fight_end_center', 'grad_accum',
-            'bf16', 'compile', 'act1_boss_reward', 'key_reward', 'act4_reward', 'heart_reward', 'tensorboard',
+            'bf16', 'compile', 'act1_boss_reward', 'win_reward', 'key_reward', 'act4_reward', 'heart_reward', 'tensorboard',
         )
         saved = {**{key: p.get_default(key) for key in new_defaults}, **state['config']}
         local = {'out', 'resume', 'init_from'}
@@ -750,8 +756,8 @@ def parse_args(argv=None):
     if not (all(0 <= x <= 1 for x in (cfg.gamma, cfg.gae_lambda, cfg.macro_gae_lambda)) and 0 < cfg.clip < 1):
         p.error('gamma and both GAE lambdas must be in [0, 1], and clip in (0, 1)')
     for name, minimum, inclusive in (('lr', 0, False), ('fh_lr', 0, False), ('max_grad_norm', 0, False),
-                                     ('act1_boss_reward', 0, True), ('key_reward', 0, True),
-                                     ('act4_reward', 0, True), ('heart_reward', 0, True),
+                                     ('act1_boss_reward', 0, True), ('win_reward', 0, True),
+                                     ('key_reward', 0, True), ('act4_reward', 0, True), ('heart_reward', 0, True),
                                      ('entropy_coef', 0, True), ('macro_entropy_coef', 0, True),
                                      ('value_coef', 0, True), ('hl_coef', 0, True), ('aux_coef', 0, True),
                                      ('fh_coef', 0, True)):
@@ -774,6 +780,7 @@ def parse_args(argv=None):
             use_alpha_reward = True
             cfg.reward = replace(
                 RewardConfig.alphadefect(act1_boss=cfg.act1_boss_reward, heart=cfg.heart_reward),
+                win=cfg.win_reward,
                 key=cfg.key_reward,
                 act4=cfg.act4_reward,
             ).to_dict()
@@ -785,7 +792,8 @@ def parse_args(argv=None):
                     or (reward_dict.get('act1_boss', 0.0) > 0 and reward_dict['act1_boss'] != cfg.act1_boss_reward)
                 ):
                     reward_dict['act1_boss'] = cfg.act1_boss_reward
-                for field, flag, fallback in (('key', 'key_reward', 0.0),
+                for field, flag, fallback in (('win', 'win_reward', 2.0),
+                                              ('key', 'key_reward', 0.0),
                                               ('act4', 'act4_reward', 0.0),
                                               ('heart', 'heart_reward', 2.0)):
                     val = getattr(cfg, flag)
@@ -801,6 +809,7 @@ def parse_args(argv=None):
             use_alpha_reward = True
             cfg.reward = replace(
                 RewardConfig.alphadefect(act1_boss=cfg.act1_boss_reward, heart=cfg.heart_reward),
+                win=cfg.win_reward,
                 key=cfg.key_reward,
                 act4=cfg.act4_reward,
             ).to_dict()
