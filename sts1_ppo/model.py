@@ -43,6 +43,8 @@ TRADEOFF_RELIC_NAMES = frozenset({
 CURSED_KEY_ID = N.RELIC_NAMES.index('Cursed Key') + 1
 DREAM_CATCHER_ID = N.RELIC_NAMES.index('Dream Catcher') + 1
 MARK_OF_THE_BLOOM_ID = N.RELIC_NAMES.index('Mark Of The Bloom') + 1
+SOZU_ID = N.RELIC_NAMES.index('Sozu') + 1
+SECRET_PORTAL_EVENT_ID = N.EVENT_NAMES.index('Secret Portal') + 1
 # Block campfire Rest when HP is already >= 85% of max HP (or Mark Of The Bloom is held)
 # and another productive campfire option (Smith/Recall/Lift/Toke/Dig) is available,
 # unless Dream Catcher makes resting yield a card reward.
@@ -69,9 +71,55 @@ def block(obs, name):
     return obs[:, start:start + rows * width].reshape(-1, rows, width)
 
 
+def _apply_act3_emerald_route_mask(obs, mask, choices, kinds):
+    """In Act 3 of a Heart run, mask out map nodes that can no longer reach the Burning Elite."""
+    g0 = LAYOUT['global'][0]
+    act = obs[..., g0 + 4]
+    emerald = obs[..., g0 + 13]
+    bx = obs[..., g0 + 24]
+    by = obs[..., g0 + 25]
+    cur_y = obs[..., g0 + 11]
+    screen = obs[..., SCREEN_COL]
+    need = np.asarray(
+        (screen == SCREEN['MAP'])
+        & (act == 3)
+        & (emerald <= 0)
+        & (bx >= 0) & (bx < 7)
+        & (by >= 0) & (by < 15)
+        & (cur_y < by)
+    )
+    if not np.any(need):
+        return
+    m0 = LAYOUT['map'][0]
+    for idx in np.ndindex(need.shape):
+        if not need[idx]:
+            continue
+        bxi = int(bx[idx])
+        byi = int(by[idx])
+        next_y = int(cur_y[idx]) + 1
+        if next_y < 0 or next_y > byi:
+            continue
+        edges = obs[idx + (slice(m0, m0 + 15 * 7 * 2),)].reshape(15, 7, 2)[:, :, 1].astype(np.int64)
+        reach = np.zeros(7, dtype=np.bool_)
+        reach[bxi] = True
+        for r in range(byi - 1, next_y - 1, -1):
+            e = edges[r]
+            left = ((e & 1) != 0) & np.concatenate(([False], reach[:-1]))
+            mid = ((e & 2) != 0) & reach
+            right = ((e & 4) != 0) & np.concatenate((reach[1:], [False]))
+            reach = left | mid | right
+        c7 = choices[idx + (slice(0, 7),)]
+        k7 = kinds[idx + (slice(0, 7),)]
+        keep = c7 & (k7 == CHOICE['MAP_NODE']) & reach
+        if keep.any():
+            mask[idx + (slice(N.ACT_CHOOSE, N.ACT_CHOOSE + 7),)] = keep
+
+
 def policy_action_mask(obs, legal):
-    """Build combat selections by adding cards, and prioritize free chests/gold/no-downside relics."""
+    """Build combat selections by adding cards, prioritize free pickups, restrict potion discards,
+    and enforce Act 3 last-chance Heart keys when --final-act is active."""
     start, rows, width = LAYOUT['choices']
+    g0 = LAYOUT['global'][0]
     picked = obs[..., start + 3:start + rows * width:width] == 1
     in_battle = obs[..., BATTLE_COL:BATTLE_COL + 1] != 0
     mask = legal.copy()
@@ -82,28 +130,39 @@ def policy_action_mask(obs, legal):
     # Free out-of-combat pickups (AlphaDefect #68/#162): claim strictly positive rewards
     # before deciding cards/potions/skip, without changing the native C++ action space.
     screen = obs[..., SCREEN_COL]
+    act = obs[..., g0 + 4]
+    cur_y = obs[..., g0 + 11]
+    has_ruby = obs[..., g0 + 12] > 0
+    has_emerald = obs[..., g0 + 13] > 0
+    has_sapphire = obs[..., g0 + 14] > 0
+    is_heart_run = (obs[..., g0 + 24] >= 0) | has_ruby | has_emerald | has_sapphire
     choices = mask[..., N.ACT_CHOOSE:N.ACT_CONFIRM]
     kinds = obs[..., start:start + rows * width:width].astype(np.int64)
     cids = np.clip(obs[..., start + 1:start + rows * width:width].astype(np.int64), 0, len(N.RELIC_NAMES))
 
-    # 1) TREASURE room: always open free chest unless player holds Cursed Key.
+    # 1) TREASURE room: always open free chest unless player holds Cursed Key
+    #    (except Act 3 guaranteed Floor 43 chest when Sapphire Key is still missing in a Heart run).
     r_start, r_rows, r_width = LAYOUT['relics']
     relic_ids = obs[..., r_start:r_start + r_rows * r_width:r_width]
     has_cursed_key = (relic_ids == CURSED_KEY_ID).any(axis=-1)
+    must_open_act3_chest = is_heart_run & (act == 3) & (cur_y == 8) & (~has_sapphire)
     open_chest = choices & (kinds == CHOICE['OPEN_CHEST'])
-    force_chest = (screen == SCREEN['TREASURE']) & (~has_cursed_key) & open_chest.any(axis=-1)
+    force_chest = (screen == SCREEN['TREASURE']) & ((~has_cursed_key) | must_open_act3_chest) & open_chest.any(axis=-1)
     if np.any(force_chest):
         forced = np.zeros_like(mask)
         forced[..., N.ACT_CHOOSE:N.ACT_CONFIRM] = open_chest
         mask = np.where(force_chest[..., None], forced, mask)
         choices = mask[..., N.ACT_CHOOSE:N.ACT_CONFIRM]
 
-    # 2) REWARDS screen: prioritize GOLD and no-downside RELICs before cards/potions/skip.
-    #    When Sapphire Key (CHOICE['KEY']) is present, keep Relic vs Key choice unconstrained.
-    has_key = (choices & (kinds == CHOICE['KEY'])).any(axis=-1)
+    # 2) REWARDS screen: prioritize GOLD, free Emerald Key (cid==1), and no-downside RELICs.
+    #    When Sapphire Key (cid==2) is present, keep Relic vs Key unconstrained in Acts 1-2,
+    #    and enforce Sapphire Key in Act 3 once free gold/emerald are claimed.
+    free_emerald = choices & (kinds == CHOICE['KEY']) & (cids == 1)
+    sapphire_choice = choices & (kinds == CHOICE['KEY']) & (cids == 2)
+    has_sapphire_choice = sapphire_choice.any(axis=-1)
     free_gold = choices & (kinds == CHOICE['GOLD'])
-    free_relic = choices & (kinds == CHOICE['RELIC']) & _NO_DOWNSIDE_RELIC[cids] & (~has_key[..., None])
-    free_pickup = free_gold | free_relic
+    free_relic = choices & (kinds == CHOICE['RELIC']) & _NO_DOWNSIDE_RELIC[cids] & (~has_sapphire_choice[..., None])
+    free_pickup = free_gold | free_emerald | free_relic
     force_reward = (screen == SCREEN['REWARDS']) & free_pickup.any(axis=-1)
     if np.any(force_reward):
         forced = np.zeros_like(mask)
@@ -111,20 +170,43 @@ def policy_action_mask(obs, legal):
         mask = np.where(force_reward[..., None], forced, mask)
         choices = mask[..., N.ACT_CHOOSE:N.ACT_CONFIRM]
 
-    # 3) REST screen: disallow wasteful resting when HP is already abundant (>= REST_HIGH_HP_RATIO)
-    #    or Mark Of The Bloom prevents healing, as long as another productive campfire option
-    #    (Smith=1, Recall=2, Lift=3, Toke=4, Dig=5) is legal and Dream Catcher is not held.
+    force_act3_sapphire = (
+        (screen == SCREEN['REWARDS'])
+        & (~force_reward)
+        & (act == 3)
+        & (~has_sapphire)
+        & has_sapphire_choice
+    )
+    if np.any(force_act3_sapphire):
+        forced = np.zeros_like(mask)
+        forced[..., N.ACT_CHOOSE:N.ACT_CONFIRM] = sapphire_choice
+        mask = np.where(force_act3_sapphire[..., None], forced, mask)
+        choices = mask[..., N.ACT_CHOOSE:N.ACT_CONFIRM]
+
+    # 3) REST screen:
+    #    a) In Act 3 final campfire (row 14, Floor 49), enforce Recall (cid==2) if Ruby Key is missing.
+    #    b) Otherwise disallow wasteful resting when HP is already abundant (>= REST_HIGH_HP_RATIO)
+    #       or Mark Of The Bloom prevents healing, if another productive campfire option is legal.
     is_rest_screen = screen == SCREEN['REST']
     if np.any(is_rest_screen):
         is_rest_opt = choices & (kinds == CHOICE['REST_OPTION'])
+        recall_opt = is_rest_opt & (cids == 2)
+        force_act3_ruby = is_rest_screen & (act == 3) & (cur_y == 14) & (~has_ruby) & recall_opt.any(axis=-1)
+        if np.any(force_act3_ruby):
+            forced = np.zeros_like(mask)
+            forced[..., N.ACT_CHOOSE:N.ACT_CONFIRM] = recall_opt
+            mask = np.where(force_act3_ruby[..., None], forced, mask)
+            choices = mask[..., N.ACT_CHOOSE:N.ACT_CONFIRM]
+            is_rest_opt = choices & (kinds == CHOICE['REST_OPTION'])
         rest_heal = is_rest_opt & (cids == 0)
         other_productive = is_rest_opt & (cids >= 1) & (cids <= 5)
-        hp = obs[..., LAYOUT['global'][0]]
-        max_hp = np.maximum(obs[..., LAYOUT['global'][0] + 1], 1.0)
+        hp = obs[..., g0]
+        max_hp = np.maximum(obs[..., g0 + 1], 1.0)
         has_dream_catcher = (relic_ids == DREAM_CATCHER_ID).any(axis=-1)
         has_bloom = (relic_ids == MARK_OF_THE_BLOOM_ID).any(axis=-1)
         block_rest = (
             is_rest_screen
+            & (~force_act3_ruby)
             & (~has_dream_catcher)
             & ((hp >= max_hp * REST_HIGH_HP_RATIO) | has_bloom)
             & rest_heal.any(axis=-1)
@@ -134,6 +216,48 @@ def policy_action_mask(obs, legal):
             mask[..., N.ACT_CHOOSE:N.ACT_CONFIRM] = np.where(
                 block_rest[..., None], choices & (~rest_heal), choices
             )
+            choices = mask[..., N.ACT_CHOOSE:N.ACT_CONFIRM]
+
+    # 3c) Act 3 Heart routing: enforce paths that can still reach the Burning Elite when Emerald Key
+    #     is missing, and prevent Secret Portal from skipping directly to Boss while missing keys.
+    _apply_act3_emerald_route_mask(obs, mask, choices, kinds)
+    missing_any_key = ~(has_ruby & has_emerald & has_sapphire)
+    block_portal = (
+        (screen == SCREEN['EVENT'])
+        & is_heart_run
+        & missing_any_key
+        & (obs[..., g0 + 9] == SECRET_PORTAL_EVENT_ID)
+        & mask[..., N.ACT_CHOOSE]
+        & mask[..., N.ACT_CHOOSE + 1]
+    )
+    if np.any(block_portal):
+        mask[..., N.ACT_CHOOSE] = np.where(block_portal, False, mask[..., N.ACT_CHOOSE])
+
+    # 4) Potion discard (AlphaDefect RunSession.cs): disallow discarding potions in combat and
+    #    out of combat unless potion slots are full, Sozu is not held, and a new potion is
+    #    obtainable on the current screen (unclaimed REWARDS potion or affordable SHOP potion).
+    discards = mask[..., N.ACT_DISCARD:N.ACT_END_TURN]
+    if np.any(discards):
+        pot_cap = obs[..., g0 + 16]
+        pot_count = (obs[..., g0 + 17:g0 + 22] > 0).sum(axis=-1)
+        potions_full = (pot_cap > 0) & (pot_count >= pot_cap)
+        has_sozu = (relic_ids == SOZU_ID).any(axis=-1)
+        is_potion_choice = kinds == CHOICE['POTION']
+        reward_has_potion = (screen == SCREEN['REWARDS']) & is_potion_choice.any(axis=-1)
+        gold = obs[..., g0 + 2]
+        cprices = obs[..., start + 3:start + rows * width:width]
+        shop_has_potion = (
+            (screen == SCREEN['SHOP'])
+            & (is_potion_choice & (cprices >= 0) & (cprices <= gold[..., None])).any(axis=-1)
+        )
+        allow_discard = (~in_battle[..., 0]) & potions_full & (~has_sozu) & (reward_has_potion | shop_has_potion)
+        other_valid = (
+            mask[..., :N.ACT_DISCARD].any(axis=-1)
+            | mask[..., N.ACT_END_TURN:].any(axis=-1)
+        )
+        block_discard = discards.any(axis=-1) & (~allow_discard) & other_valid
+        if np.any(block_discard):
+            mask[..., N.ACT_DISCARD:N.ACT_END_TURN] = np.where(block_discard[..., None], False, discards)
     return mask
 
 
