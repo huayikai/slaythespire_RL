@@ -2,6 +2,7 @@
 
 import torch
 from torch import nn
+from torch.nn import functional as F
 from sts_rl import native as N
 
 from sts1_ppo.model import CHOICE, EntityPolicy, LAYOUT, SCREEN, block, masked_mean, mlp, public_map, scaled
@@ -103,14 +104,19 @@ class KaiwuPolicy(EntityPolicy):
     _value = AlphaDefectPolicy._value
 
     def __init__(self, d=256, layers=4, heads=4, action_preview=True, practice=False, score_heads=8,
-                 paper_heads=False, future_head=False, hl_detach=False):
+                 paper_heads=False, future_head=False, hl_detach=False,
+                 action_cross_attn=False, deck_pma=False, pma_seeds=4):
         super().__init__(d, layers, heads, action_preview=action_preview, practice_mode_embedding=practice)
+        self.d = d
         self.heads = heads
         self.score_heads = score_heads if d % score_heads == 0 else heads
         self.score_dk = d // self.score_heads
         self.score_scale = self.score_dk ** -0.5
         self.paper_heads = bool(paper_heads)
         self.hl_detach = bool(hl_detach)
+        self.action_cross_attn = bool(action_cross_attn)
+        self.deck_pma = bool(deck_pma)
+        self.pma_seeds_n = int(pma_seeds)
 
         # Match AlphaDefect's 4*d FFN width in Pre-LN Transformer.
         layer = nn.TransformerEncoderLayer(d, heads, 4 * d, dropout=0, batch_first=True, norm_first=True)
@@ -155,6 +161,27 @@ class KaiwuPolicy(EntityPolicy):
         for gate in (self.combat_gate, self.macro_gate):
             nn.init.zeros_(gate.weight)
             nn.init.constant_(gate.bias, 1.0 / self.score_heads)
+
+        # Innovation B: Multi-Query Set-Attention Pooling (PMA) over draw/discard/exhaust/deck/relics.
+        if self.deck_pma:
+            k_seeds = self.pma_seeds_n
+            self.pma_seeds = nn.Parameter(torch.randn(5, k_seeds, d) * (d ** -0.5))
+            self.pma_key = nn.Linear(d, d, bias=False)
+            self.pma_val = nn.Linear(d, d, bias=False)
+            self.pma_norm = nn.LayerNorm(d)
+            self.pma_out = mlp(k_seeds * d, d, d)
+            nn.init.zeros_(self.pma_out[-1].weight)
+            nn.init.zeros_(self.pma_out[-1].bias)
+
+        # Innovation A: Action-to-Entity Cross-Attention letting each legal action query all board tokens.
+        if self.action_cross_attn:
+            self.xattn_q_norm = nn.LayerNorm(d)
+            self.xattn_kv_norm = nn.LayerNorm(d)
+            self.xattn_q = nn.Linear(d, d, bias=False)
+            self.xattn_kv = nn.Linear(d, 2 * d, bias=False)
+            self.xattn_out = mlp(d, 2 * d, d)
+            nn.init.zeros_(self.xattn_out[-1].weight)
+            nn.init.zeros_(self.xattn_out[-1].bias)
 
         self.future_readout = None
         self.future_score = None
@@ -303,6 +330,44 @@ class KaiwuPolicy(EntityPolicy):
         summary = summary.index_copy(0, map_idx, self.map_boss_summary(cur_summary).to(summary.dtype).unsqueeze(1))
         return dag_nodes, summary, is_map[:, None]
 
+    def _pma_pool(self, x, valid, pile_idx):
+        base = self.pool(x, valid, 7 + pile_idx)
+        if not self.deck_pma:
+            return base
+        q = self.pma_seeds[pile_idx].to(x.dtype)
+        k = self.pma_key(x)
+        v = self.pma_val(x)
+        attn = torch.einsum('kd,bld->bkl', q, k).float() * (self.d ** -0.5)
+        has_any = valid.any(dim=1, keepdim=True)
+        safe = valid[:, None, :].clone()
+        safe[:, :, 0] |= ~has_any
+        weights = attn.masked_fill(~safe, -torch.inf).softmax(dim=-1).to(v.dtype)
+        weights = weights * has_any[:, :, None].to(weights.dtype)
+        pooled = torch.einsum('bkl,bld->bkd', weights, v)
+        pooled = self.pma_norm(pooled).reshape(x.size(0), self.pma_seeds_n * self.d)
+        return base + self.pma_out(pooled).to(base.dtype)
+
+    def _action_cross_attend(self, keys, slots, valid, mask, row, action):
+        counts = mask.sum(dim=1)
+        c_max = int(counts.max().item())
+        if c_max == 0:
+            return keys
+        B = slots.size(0)
+        dk = self.d // self.heads
+        col_idx = mask.long().cumsum(dim=1)[row, action] - 1
+        cand_pad = keys.new_zeros(B, c_max, self.d)
+        cand_pad[row, col_idx] = keys
+        keep = valid.any(0)
+        slots_k = slots[:, keep]
+        valid_k = valid[:, keep]
+        q = self.xattn_q(self.xattn_q_norm(cand_pad)).view(B, c_max, self.heads, dk).transpose(1, 2)
+        k, v = self.xattn_kv(self.xattn_kv_norm(slots_k)).chunk(2, dim=-1)
+        k = k.view(B, -1, self.heads, dk).transpose(1, 2)
+        v = v.view(B, -1, self.heads, dk).transpose(1, 2)
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=valid_k[:, None, None, :])
+        out = out.transpose(1, 2).reshape(B, c_max, self.d)[row, col_idx]
+        return keys + self.xattn_out(out).to(keys.dtype)
+
     def encode(self, obs, practice=None):
         g = block(obs, 'global')[:, 0]
         cls = block(obs, 'class')[:, 0]
@@ -352,10 +417,10 @@ class KaiwuPolicy(EntityPolicy):
             pile = block(obs, name)
             cards = self.cards(pile[..., 0].long(), pile[..., 1].long())
             cards = cards + self.pile_card_numbers(scaled(pile[..., 2:3]))
-            piles.append(self.pool(cards, pile[..., 0] > 0, 7 + i))
+            piles.append(self._pma_pool(cards, pile[..., 0] > 0, i))
         relic = block(obs, 'relics')
         relic_x = self.relics(relic[..., 0].long()) + self.relic_counter(scaled(relic[..., 1:2]))
-        piles.append(self.pool(relic_x, relic[..., 0] > 0, 11))
+        piles.append(self._pma_pool(relic_x, relic[..., 0] > 0, 4))
 
         core = (glob[:, None], player[:, None], enemy, hand_x, pots, orb_x, map_summary)
         core = [x + self.type_embedding[i] for i, x in enumerate(core)]
@@ -369,12 +434,12 @@ class KaiwuPolicy(EntityPolicy):
 
         sizes = [part.size(1) for part in core] + [choices.size(1), len(piles)]
         _, _, enemy_ctx, hand_ctx, pot_ctx, _, _, choice_ctx, _ = slots.split(sizes, dim=1)
-        return state, battle, (enemy_ctx, hand_ctx, pot_ctx, choice_ctx, hand[..., 4].bool(), potion_ids, choice_kinds)
+        return state, battle, (enemy_ctx, hand_ctx, pot_ctx, choice_ctx, hand[..., 4].bool(), potion_ids, choice_kinds, slots, valid)
 
     def forward(self, obs, mask, previews=None, practice=None, privileged=None, training_heads=False):
         mask = mask.bool()
         state, battle, entities = self.encode(obs, practice)
-        enemy, hand, potions, choices, hand_targets, potion_ids, choice_kinds = entities
+        enemy, hand, potions, choices, hand_targets, potion_ids, choice_kinds, slots, valid = entities
         row, action = mask.nonzero(as_tuple=True)
         kind = self.action_kinds[action]
         play, drink, discard, choose = (kind == i for i in (0, 1, 2, 4))
@@ -400,6 +465,8 @@ class KaiwuPolicy(EntityPolicy):
         film = torch.where(battle[:, None], self.combat_film(state), self.macro_film(state))
         gamma, beta = film.chunk(2, dim=-1)
         keys = key_raw * (1.0 + gamma[row].to(key_raw.dtype)) + beta[row].to(key_raw.dtype)
+        if self.action_cross_attn:
+            keys = self._action_cross_attend(keys, slots, valid, mask, row, action)
 
         query = torch.where(battle[:, None], self.combat_actor(state), self.macro_actor(state))
         q_mh = query[row].view(-1, self.score_heads, self.score_dk)
@@ -433,20 +500,31 @@ class KaiwuPolicy(EntityPolicy):
 _UPGRADE_HEAD_PREFIXES = (
     'combat_hl.', 'macro_hl.', 'hl_', 'combat_outcome.',
     'priv_', 'future_content', 'future_readout.', 'future_score.', 'future_target_std',
+    'pma_', 'xattn_',
 )
 
 
-def load_kaiwu_weights(model: KaiwuPolicy, saved: dict, practice_slots: bool, allow_upgrade: bool = False) -> bool:
-    """Load Kaiwu checkpoint weights, supporting lossless zero-init upgrade to paper_heads/future_head."""
+def load_kaiwu_weights(model: KaiwuPolicy, saved: dict, practice_slots: bool,
+                       allow_upgrade: bool = False, use_ema: bool = False) -> tuple[bool, bool]:
+    """Load Kaiwu checkpoint weights, supporting EMA warm-start and lossless zero-init upgrades."""
     weights = dict(saved['model'])
     if practice_slots and saved.get('practice_value') is not None:
         weights.update({f'practice_critic.{k}': v for k, v in saved['practice_value'].items()})
     elif practice_slots and model.practice_critic is not None:
         weights.update({f'practice_critic.{k}': v for k, v in model.practice_critic.state_dict().items()})
 
+    loaded_ema = False
+    if use_ema and saved.get('ema') and 'shadow' in saved['ema']:
+        for k, v in saved['ema']['shadow'].items():
+            if not practice_slots and k.startswith('practice_critic.'):
+                continue
+            if k in weights:
+                weights[k] = v.to(dtype=weights[k].dtype)
+        loaded_ema = True
+
     if not allow_upgrade:
         model.load_state_dict(weights)
-        return False
+        return False, loaded_ema
 
     target_sd = model.state_dict()
     upgraded = False
@@ -465,4 +543,4 @@ def load_kaiwu_weights(model: KaiwuPolicy, saved: dict, practice_slots: bool, al
             upgraded = True
 
     model.load_state_dict(weights)
-    return upgraded
+    return upgraded, loaded_ema

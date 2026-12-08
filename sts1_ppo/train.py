@@ -511,6 +511,9 @@ def model_from_config(cfg):
             paper_heads=paper_heads,
             future_head=bool(getattr(cfg, 'future_head', False)) if paper_heads else False,
             hl_detach=bool(getattr(cfg, 'hl_detach', False)),
+            action_cross_attn=bool(getattr(cfg, 'action_cross_attn', False)),
+            deck_pma=bool(getattr(cfg, 'deck_pma', False)),
+            pma_seeds=int(getattr(cfg, 'pma_seeds', 4)),
         )
         model.practice_critic = None
         return model

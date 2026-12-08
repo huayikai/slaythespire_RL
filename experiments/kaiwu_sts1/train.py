@@ -24,7 +24,8 @@ from .rewards import AlphaDefectEnv
 MODEL = 'kaiwu_dag_film_qk'
 LOCKED_CONFIG = ('seed', 'character', 'ascension', 'final_act', 'd_model', 'layers', 'heads',
                  'score_heads', 'action_preview', 'paper_heads', 'future_head', 'privileged',
-                 'hl_detach', 'practice_fraction', 'num_envs',
+                 'hl_detach', 'action_cross_attn', 'deck_pma', 'pma_seeds',
+                 'practice_fraction', 'num_envs',
                  'max_episode_steps', 'gamma', 'gae_lambda', 'dual_gae', 'macro_gae_lambda')
 
 
@@ -140,6 +141,14 @@ def parse_args(argv):
     p.add_argument('--heads', type=int, default=4)
     p.add_argument('--score-heads', type=int, default=8)
     p.add_argument('--action-preview', action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument('--action-cross-attn', action=argparse.BooleanOptionalAction, default=True,
+                   help='Enable Action-to-Entity Cross-Attention over board tokens before MHQK scoring')
+    p.add_argument('--deck-pma', action=argparse.BooleanOptionalAction, default=True,
+                   help='Enable Multi-Query Set-Attention Pooling (PMA) over piles, deck, and relics')
+    p.add_argument('--pma-seeds', type=int, default=4,
+                   help='Number of learned query seeds per pile when --deck-pma is enabled')
+    p.add_argument('--init-from-ema', action=argparse.BooleanOptionalAction, default=True,
+                   help='When using --init-from, load EMA shadow weights if available in checkpoint')
     p.add_argument('--paper-heads', action=argparse.BooleanOptionalAction, default=True,
                    help='Enable privileged critic + HL-Gauss value + combat outcome auxiliary heads')
     p.add_argument('--privileged', action=argparse.BooleanOptionalAction, default=True,
@@ -192,10 +201,13 @@ def parse_args(argv):
         if head.init_from:
             skip.add('total_steps')
         defaults = {key: value for key, value in saved['config'].items() if key not in skip}
-        if head.resume and 'paper_heads' not in saved['config']:
-            defaults.setdefault('paper_heads', False)
-            defaults.setdefault('future_head', False)
-            defaults.setdefault('privileged', False)
+        if head.resume:
+            if 'paper_heads' not in saved['config']:
+                defaults.setdefault('paper_heads', False)
+                defaults.setdefault('future_head', False)
+                defaults.setdefault('privileged', False)
+            defaults.setdefault('action_cross_attn', False)
+            defaults.setdefault('deck_pma', False)
         p.set_defaults(**defaults)
     cfg = p.parse_args(argv)
     cfg.model = MODEL
@@ -211,7 +223,7 @@ def parse_args(argv):
                 p.error(f'cannot change architecture field {key} with --init-from')
 
     positive = ('total_steps', 'num_envs', 'env_threads', 'torch_threads', 'max_episode_steps', 'd_model',
-                'layers', 'heads', 'score_heads', 'rollout_steps', 'minibatch', 'grad_accum', 'epochs',
+                'layers', 'heads', 'score_heads', 'pma_seeds', 'rollout_steps', 'minibatch', 'grad_accum', 'epochs',
                 'lr', 'fh_lr', 'clip', 'target_kl', 'max_grad_norm', 'save_every', 'log_every')
     if any(not np.isfinite(getattr(cfg, key)) or getattr(cfg, key) <= 0 for key in positive):
         p.error('step counts, sizes, learning rate and clipping limits must be positive and finite')
@@ -263,11 +275,18 @@ def main(argv=None):
         cfg.d_model, cfg.layers, cfg.heads, cfg.action_preview,
         bool(practice_slots), score_heads=cfg.score_heads,
         paper_heads=cfg.paper_heads, future_head=cfg.future_head, hl_detach=cfg.hl_detach,
+        action_cross_attn=cfg.action_cross_attn, deck_pma=cfg.deck_pma, pma_seeds=cfg.pma_seeds,
     ).to(device)
     if saved:
-        upgraded = load_kaiwu_weights(model, saved, bool(practice_slots), allow_upgrade=bool(cfg.init_from))
+        upgraded, loaded_ema = load_kaiwu_weights(
+            model, saved, bool(practice_slots),
+            allow_upgrade=bool(cfg.init_from),
+            use_ema=bool(cfg.init_from and cfg.init_from_ema),
+        )
+        if loaded_ema:
+            print('Initialized Kaiwu weights from checkpoint EMA shadow.', flush=True)
         if upgraded:
-            print('Upgraded legacy Kaiwu checkpoint with zero-initialized privileged/auxiliary heads.', flush=True)
+            print('Upgraded Kaiwu checkpoint with zero-initialized new modules/heads.', flush=True)
 
     optimizer, muon, fh_opt, own_clip = build_optimizers(model, cfg, device)
     ema = ModelEMA(model, decay=cfg.ema_decay) if cfg.ema_decay > 0 else None
@@ -312,7 +331,8 @@ def main(argv=None):
     out.mkdir(parents=True, exist_ok=False)
     (out / 'config.json').write_text(json.dumps(vars(cfg), indent=2), encoding='utf-8')
     print(f'{cfg.model} on {device}, {sum(p.numel() for p in model.parameters()):,} parameters'
-          f' (d={cfg.d_model}, L={cfg.layers}, score_heads={cfg.score_heads}, paper={cfg.paper_heads},'
+          f' (d={cfg.d_model}, L={cfg.layers}, score_heads={cfg.score_heads}, xattn={cfg.action_cross_attn},'
+          f' pma={cfg.deck_pma}({cfg.pma_seeds}), paper={cfg.paper_heads},'
           f' priv={cfg.privileged}, fh={cfg.future_head}, opt={cfg.optimizer},'
           f' ema={cfg.ema_decay}, bf16={cfg.bf16 and device.type == "cuda"})', flush=True)
 
