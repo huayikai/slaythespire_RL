@@ -39,7 +39,11 @@ def make_env(cfg, n, training=False):
         threads=min(n, cfg.env_threads),
         max_steps=cfg.max_episode_steps,
         final_act=cfg.final_act,
+        floor_reward=cfg.floor_reward,
         act1_boss_reward=cfg.act1_boss_reward,
+        act2_boss_reward=cfg.act2_boss_reward,
+        act3_boss_reward=cfg.act3_boss_reward,
+        act3_boss2_reward=cfg.act3_boss2_reward,
         win_reward=cfg.win_reward,
         key_reward=cfg.key_reward,
         act4_reward=cfg.act4_reward,
@@ -51,6 +55,10 @@ def make_env(cfg, n, training=False):
         practice_slots=practice_slots,
         practice_boss_fraction=cfg.practice_boss_fraction if practice_slots else None,
         practice_act_weights=tuple(cfg.practice_act_weights),
+        practice_mix_fraction=cfg.practice_mix_fraction if practice_slots else 0.0,
+        practice_synergy_share=cfg.practice_synergy_share if practice_slots else 0.0,
+        practice_bank_share=cfg.practice_bank_share if practice_slots else 0.0,
+        practice_deck_bank=cfg.practice_deck_bank if practice_slots else None,
     )
 
 
@@ -122,7 +130,11 @@ def parse_args(argv):
     p.add_argument('--character', choices=[name.lower() for name in N.CHARACTERS], default='ironclad')
     p.add_argument('--ascension', type=int, choices=range(21), default=0)
     p.add_argument('--final-act', action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument('--floor-reward', type=float, default=0.02)
     p.add_argument('--act1-boss-reward', type=float, default=0.5)
+    p.add_argument('--act2-boss-reward', type=float, default=0.5)
+    p.add_argument('--act3-boss-reward', type=float, default=1.5)
+    p.add_argument('--act3-boss2-reward', type=float, default=2.0)
     p.add_argument('--win-reward', type=float, default=2.0)
     p.add_argument('--key-reward', type=float, default=0.0)
     p.add_argument('--act4-reward', type=float, default=0.0)
@@ -164,6 +176,14 @@ def parse_args(argv):
     p.add_argument('--practice-boss-fraction', type=float, default=0.20)
     p.add_argument('--practice-act-weights', type=float, nargs=4, default=[0.35, 0.55, 0.10, 0.0],
                    metavar='WEIGHT')
+    p.add_argument('--practice-mix-fraction', type=float, default=0.0,
+                   help='Fixed share of practice fights using synthetic mixed/synergy decks (e.g. 0.15-0.20 early)')
+    p.add_argument('--practice-synergy-share', type=float, default=0.0,
+                   help='Share of synthetic practice decks seeded with a defensive/engine synergy pack (e.g. 0.0-0.2)')
+    p.add_argument('--practice-bank-share', type=float, default=0.0,
+                   help='Share of synthetic practice decks drawn from --practice-deck-bank (e.g. 0.5-0.6)')
+    p.add_argument('--practice-deck-bank', default=None,
+                   help='External JSON/JSONL file or .run/.json.gz directory of real winning/Heart decks')
 
     p.add_argument('--rollout-steps', type=int, default=256)
     p.add_argument('--minibatch', type=int, default=2048)
@@ -184,6 +204,8 @@ def parse_args(argv):
     p.add_argument('--value-coef', type=float, default=0.5)
     p.add_argument('--entropy-coef', type=float, default=0.01)
     p.add_argument('--macro-entropy-coef', type=float, default=0.05)
+    p.add_argument('--card-entropy-coef', type=float, default=None,
+                   help='Optional entropy weight for drafting/build screens (REWARDS/SHOP/BOSS_RELIC/out-of-combat CARD_SELECT)')
     p.add_argument('--max-grad-norm', type=float, default=1.0)
     p.add_argument('--bf16', action=argparse.BooleanOptionalAction, default=True)
     p.add_argument('--compile', action=argparse.BooleanOptionalAction, default=False)
@@ -233,6 +255,12 @@ def parse_args(argv):
         p.error('--practice-fraction requires [0, 1) and at least two environments when enabled')
     if not 0 <= cfg.practice_boss_fraction <= 1:
         p.error('--practice-boss-fraction must be in [0, 1]')
+    if (not 0 <= cfg.practice_mix_fraction <= 1 or not 0 <= cfg.practice_synergy_share <= 1
+            or not 0 <= cfg.practice_bank_share <= 1
+            or cfg.practice_synergy_share + cfg.practice_bank_share > 1.0 + 1e-9):
+        p.error('--practice-mix-fraction, --practice-synergy-share and --practice-bank-share must be in [0, 1] with synergy + bank <= 1')
+    if cfg.practice_bank_share > 0 and not cfg.practice_deck_bank:
+        p.error('--practice-bank-share > 0 requires --practice-deck-bank')
     if not all(np.isfinite(w) and w >= 0 for w in cfg.practice_act_weights) or not any(cfg.practice_act_weights):
         p.error('--practice-act-weights requires four nonnegative finite weights with at least one positive')
     if any(not 0 <= value <= 1 for value in (cfg.gamma, cfg.gae_lambda, cfg.macro_gae_lambda)):
@@ -242,10 +270,13 @@ def parse_args(argv):
     if cfg.stall_turns < 0 or cfg.eval_stall_turns < 0:
         p.error('--stall-turns and --eval-stall-turns must be nonnegative')
     if any(not np.isfinite(value) or value < 0 for value in (
-            cfg.act1_boss_reward, cfg.win_reward, cfg.key_reward, cfg.act4_reward, cfg.heart_reward,
+            cfg.floor_reward, cfg.act1_boss_reward, cfg.act2_boss_reward, cfg.act3_boss_reward,
+            cfg.act3_boss2_reward, cfg.win_reward, cfg.key_reward, cfg.act4_reward, cfg.heart_reward,
             cfg.hl_coef, cfg.aux_coef, cfg.fh_coef,
             cfg.value_coef, cfg.entropy_coef, cfg.macro_entropy_coef)):
         p.error('reward, aux, value and entropy coefficients must be nonnegative and finite')
+    if cfg.card_entropy_coef is not None and (not np.isfinite(cfg.card_entropy_coef) or cfg.card_entropy_coef < 0):
+        p.error('--card-entropy-coef must be nonnegative and finite')
     if not cfg.paper_heads:
         cfg.future_head = False
         cfg.privileged = False
@@ -368,6 +399,8 @@ def main(argv=None):
             if practice_slots:
                 n_p = len(practice_recent)
                 completed = sum(not e['truncated'] for e in practice_recent)
+                synth_completed = [e for e in practice_recent if e.get('synthetic') and not e['truncated']]
+                bank_completed = [e for e in practice_recent if e.get('practice_source') == 'bank' and not e['truncated']]
                 row['practice'] = {
                     'pool_size': env.native.practice_pool_size,
                     'step_share': float(batch.practice.mean()),
@@ -376,6 +409,14 @@ def main(argv=None):
                     'mean_hp_lost': sum(e['hp_lost'] for e in practice_recent) / n_p if n_p else None,
                     'boss_share': sum(e['room'] == 'BOSS' for e in practice_recent) / n_p if n_p else None,
                     'elite_share': sum(e['room'] == 'ELITE' for e in practice_recent) / n_p if n_p else None,
+                    'synthetic_share': sum(bool(e.get('synthetic')) for e in practice_recent) / n_p if n_p else None,
+                    'synthetic_win_rate': (sum(e['won'] for e in synth_completed) / len(synth_completed)
+                                           if synth_completed else None),
+                    'bank_share': sum(e.get('practice_source') == 'bank' for e in practice_recent) / n_p if n_p else None,
+                    'bank_win_rate': (sum(e['won'] for e in bank_completed) / len(bank_completed)
+                                      if bank_completed else None),
+                    'synergy_share': sum(e.get('practice_source') == 'synergy' for e in practice_recent) / n_p if n_p else None,
+                    'random_share': sum(e.get('practice_source') == 'random' for e in practice_recent) / n_p if n_p else None,
                 }
                 for act, results in enumerate(practice_boss_results, start=1):
                     row['practice'][f'act{act}_boss_win_rate'] = sum(results) / len(results) if results else None

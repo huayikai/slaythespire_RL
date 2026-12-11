@@ -320,8 +320,20 @@ def optimize(model, optimizer, batch, last, cfg, device, rng, *,
             action_entropy = dist.entropy()
             entropy = action_entropy.mean()
             entropy_bonus = cfg.entropy_coef * entropy
-            if cfg.dual_gae:
-                entropy_coef = torch.where(obs[:, BATTLE_COL].bool(), cfg.entropy_coef, cfg.macro_entropy_coef)
+            card_ent = getattr(cfg, 'card_entropy_coef', None)
+            if cfg.dual_gae or card_ent is not None:
+                in_battle = obs[:, BATTLE_COL].bool()
+                macro_c = cfg.macro_entropy_coef if cfg.dual_gae else cfg.entropy_coef
+                entropy_coef = torch.where(in_battle, cfg.entropy_coef, macro_c)
+                if card_ent is not None:
+                    scr = obs[:, SCREEN_COL]
+                    is_draft = (~in_battle) & (
+                        (scr == SCREEN['REWARDS'])
+                        | (scr == SCREEN['SHOP'])
+                        | (scr == SCREEN['BOSS_RELIC'])
+                        | (scr == SCREEN['CARD_SELECT'])
+                    )
+                    entropy_coef = torch.where(is_draft, float(card_ent), entropy_coef)
                 entropy_bonus = (entropy_coef * action_entropy).mean()
             loss = policy_loss + cfg.value_coef * value_loss - entropy_bonus
             if paper:
@@ -483,6 +495,14 @@ def make_env(cfg, n, training=False):
         if cfg.practice_boss_fraction is not None:
             practice['practice_boss_fraction'] = cfg.practice_boss_fraction
             practice['practice_act_weights'] = cfg.practice_act_weights
+        if getattr(cfg, 'practice_mix_fraction', 0.0):
+            practice['practice_mix_fraction'] = cfg.practice_mix_fraction
+        if getattr(cfg, 'practice_synergy_share', 0.0):
+            practice['practice_synergy_share'] = cfg.practice_synergy_share
+        if getattr(cfg, 'practice_bank_share', 0.0):
+            practice['practice_bank_share'] = cfg.practice_bank_share
+        if getattr(cfg, 'practice_deck_bank', None):
+            practice['practice_deck_bank'] = cfg.practice_deck_bank
         if cfg.practice_boss_damage_coef:
             practice['practice_boss_damage_coef'] = cfg.practice_boss_damage_coef
         if cfg.practice_hp_loss_coef is not None:
@@ -594,8 +614,16 @@ def parse_args(argv=None):
                         help='AlphaDefect milestone rewards (default when no other reward flag is set)')
     reward.add_argument('--progress-reward', action='store_true',
                         help='Legacy progress_score + combat_hp_loss + gold_earned shaping')
+    p.add_argument('--floor-reward', type=float, default=0.02,
+                   help='Per-floor milestone under --alpha-reward (default 0.02; anneal toward 0 for late Heart focus)')
     p.add_argument('--act1-boss-reward', type=float, default=0.5,
                    help='Act 1 boss milestone under --alpha-reward (0.5 at start, 0.1 once Act 1 boss >90%)')
+    p.add_argument('--act2-boss-reward', type=float, default=0.5,
+                   help='Act 2 boss milestone under --alpha-reward (default 0.5)')
+    p.add_argument('--act3-boss-reward', type=float, default=1.5,
+                   help='Act 3 first boss milestone under --alpha-reward (default 1.5)')
+    p.add_argument('--act3-boss2-reward', type=float, default=2.0,
+                   help='A20 Act 3 second boss milestone under --alpha-reward (default 2.0)')
     p.add_argument('--win-reward', type=float, default=2.0,
                    help='Act 3 win milestone under --alpha-reward (default 2.0; e.g. 0.5 under --final-act)')
     p.add_argument('--key-reward', type=float, default=0.0,
@@ -616,6 +644,14 @@ def parse_args(argv=None):
                    help='Probability of selecting the Boss pool when both Boss and non-Boss pools exist')
     p.add_argument('--practice-act-weights', type=float, nargs=4, default=[1.0] * 4,
                    metavar='WEIGHT', help='Relative snapshot sampling weights for Acts 1–4')
+    p.add_argument('--practice-mix-fraction', type=float, default=0.0,
+                   help='Fixed share of practice fights using synthetic mixed/synergy decks (e.g. 0.15-0.20 early)')
+    p.add_argument('--practice-synergy-share', type=float, default=0.0,
+                   help='Share of synthetic practice decks seeded with a defensive/engine synergy pack (e.g. 0.0-0.2)')
+    p.add_argument('--practice-bank-share', type=float, default=0.0,
+                   help='Share of synthetic practice decks drawn from --practice-deck-bank (e.g. 0.5-0.6)')
+    p.add_argument('--practice-deck-bank', default=None,
+                   help='External JSON/JSONL file or .run/.json.gz directory of real winning/Heart decks')
     p.add_argument('--practice-boss-damage-coef', type=float, default=0.5,
                    help='Partial credit for enemy HP removed in lost Boss practice fights')
     p.add_argument('--practice-boss-win-bonus', type=float, default=None,
@@ -675,6 +711,8 @@ def parse_args(argv=None):
     p.add_argument('--grad-accum', type=int, default=1, help='Gradient accumulation minibatches per optimizer step')
     p.add_argument('--entropy-coef', type=float, default=0.01)
     p.add_argument('--macro-entropy-coef', type=float, default=0.05, help='Non-combat entropy weight with --dual-gae')
+    p.add_argument('--card-entropy-coef', type=float, default=None,
+                   help='Optional entropy weight for drafting/build screens (REWARDS/SHOP/BOSS_RELIC/out-of-combat CARD_SELECT); defaults to --macro-entropy-coef')
     p.add_argument('--value-coef', type=float, default=0.5)
     p.add_argument('--max-grad-norm', type=float, default=1.0)
     p.add_argument('--bf16', action=argparse.BooleanOptionalAction, default=True,
@@ -699,13 +737,16 @@ def parse_args(argv=None):
         except (OSError, ValueError) as exc:
             p.error(f'{path}: {exc}')
         new_defaults = (
-            'action_preview', 'dual_gae', 'macro_gae_lambda', 'macro_entropy_coef', 'combat_practice',
+            'action_preview', 'dual_gae', 'macro_gae_lambda', 'macro_entropy_coef', 'card_entropy_coef', 'combat_practice',
             'full_run_fraction', 'practice_mode_embedding', 'practice_boss_fraction',
-            'practice_act_weights', 'practice_boss_damage_coef', 'practice_boss_win_bonus',
+            'practice_act_weights', 'practice_mix_fraction', 'practice_synergy_share',
+            'practice_bank_share', 'practice_deck_bank',
+            'practice_boss_damage_coef', 'practice_boss_win_bonus',
             'practice_net_hp_coef', 'practice_hp_loss_coef', 'target_kl', 'loop_cut', 'stall_turns',
             'eval_stall_turns', 'recycle', 'future_head', 'privileged', 'hl_detach', 'hl_coef', 'aux_coef',
             'fh_coef', 'optimizer', 'muon_lr', 'fh_lr', 'ema_decay', 'fight_end_center', 'grad_accum',
-            'bf16', 'compile', 'act1_boss_reward', 'win_reward', 'key_reward', 'act4_reward', 'heart_reward', 'tensorboard',
+            'bf16', 'compile', 'floor_reward', 'act1_boss_reward', 'act2_boss_reward',
+            'act3_boss_reward', 'act3_boss2_reward', 'win_reward', 'key_reward', 'act4_reward', 'heart_reward', 'tensorboard',
         )
         saved = {**{key: p.get_default(key) for key in new_defaults}, **state['config']}
         local = {'out', 'resume', 'init_from'}
@@ -746,6 +787,14 @@ def parse_args(argv=None):
         p.error('--practice-act-weights requires four finite nonnegative weights, at least one positive')
     if cfg.practice_act_weights != [1.0] * 4 and cfg.practice_boss_fraction is None:
         p.error('--practice-act-weights requires --practice-boss-fraction')
+    if (not 0 <= cfg.practice_mix_fraction <= 1 or not 0 <= cfg.practice_synergy_share <= 1
+            or not 0 <= cfg.practice_bank_share <= 1
+            or cfg.practice_synergy_share + cfg.practice_bank_share > 1.0 + 1e-9):
+        p.error('--practice-mix-fraction, --practice-synergy-share and --practice-bank-share must be in [0, 1] with synergy + bank <= 1')
+    if (cfg.practice_mix_fraction > 0 or cfg.practice_synergy_share > 0 or cfg.practice_bank_share > 0) and cfg.practice_boss_fraction is None:
+        p.error('--practice-mix-fraction/--practice-synergy-share/--practice-bank-share require --practice-boss-fraction')
+    if cfg.practice_bank_share > 0 and not cfg.practice_deck_bank:
+        p.error('--practice-bank-share > 0 requires --practice-deck-bank')
     if not 0 <= cfg.practice_boss_damage_coef <= 1:
         p.error('--practice-boss-damage-coef must be in [0, 1]')
     if cfg.practice_hp_loss_coef is not None and (not np.isfinite(cfg.practice_hp_loss_coef) or cfg.practice_hp_loss_coef < 0):
@@ -759,7 +808,9 @@ def parse_args(argv=None):
     if not (all(0 <= x <= 1 for x in (cfg.gamma, cfg.gae_lambda, cfg.macro_gae_lambda)) and 0 < cfg.clip < 1):
         p.error('gamma and both GAE lambdas must be in [0, 1], and clip in (0, 1)')
     for name, minimum, inclusive in (('lr', 0, False), ('fh_lr', 0, False), ('max_grad_norm', 0, False),
-                                     ('act1_boss_reward', 0, True), ('win_reward', 0, True),
+                                     ('floor_reward', 0, True), ('act1_boss_reward', 0, True),
+                                     ('act2_boss_reward', 0, True), ('act3_boss_reward', 0, True),
+                                     ('act3_boss2_reward', 0, True), ('win_reward', 0, True),
                                      ('key_reward', 0, True), ('act4_reward', 0, True), ('heart_reward', 0, True),
                                      ('entropy_coef', 0, True), ('macro_entropy_coef', 0, True),
                                      ('value_coef', 0, True), ('hl_coef', 0, True), ('aux_coef', 0, True),
@@ -767,6 +818,8 @@ def parse_args(argv=None):
         value = getattr(cfg, name)
         if not np.isfinite(value) or value < minimum or (not inclusive and value == minimum):
             p.error(f'Invalid --{name.replace("_", "-")}')
+    if cfg.card_entropy_coef is not None and (not np.isfinite(cfg.card_entropy_coef) or cfg.card_entropy_coef < 0):
+        p.error('Invalid --card-entropy-coef')
     if cfg.muon_lr is None:
         cfg.muon_lr = 2.0 * cfg.lr
     elif not np.isfinite(cfg.muon_lr) or cfg.muon_lr <= 0:
@@ -783,6 +836,10 @@ def parse_args(argv=None):
             use_alpha_reward = True
             cfg.reward = replace(
                 RewardConfig.alphadefect(act1_boss=cfg.act1_boss_reward, heart=cfg.heart_reward),
+                floor=cfg.floor_reward,
+                act2_boss=cfg.act2_boss_reward,
+                act3_boss=cfg.act3_boss_reward,
+                act3_boss2=cfg.act3_boss2_reward,
                 win=cfg.win_reward,
                 key=cfg.key_reward,
                 act4=cfg.act4_reward,
@@ -795,7 +852,11 @@ def parse_args(argv=None):
                     or (reward_dict.get('act1_boss', 0.0) > 0 and reward_dict['act1_boss'] != cfg.act1_boss_reward)
                 ):
                     reward_dict['act1_boss'] = cfg.act1_boss_reward
-                for field, flag, fallback in (('win', 'win_reward', 2.0),
+                for field, flag, fallback in (('floor', 'floor_reward', 0.02),
+                                              ('act2_boss', 'act2_boss_reward', 0.5),
+                                              ('act3_boss', 'act3_boss_reward', 1.5),
+                                              ('act3_boss2', 'act3_boss2_reward', 2.0),
+                                              ('win', 'win_reward', 2.0),
                                               ('key', 'key_reward', 0.0),
                                               ('act4', 'act4_reward', 0.0),
                                               ('heart', 'heart_reward', 2.0)):
@@ -812,6 +873,10 @@ def parse_args(argv=None):
             use_alpha_reward = True
             cfg.reward = replace(
                 RewardConfig.alphadefect(act1_boss=cfg.act1_boss_reward, heart=cfg.heart_reward),
+                floor=cfg.floor_reward,
+                act2_boss=cfg.act2_boss_reward,
+                act3_boss=cfg.act3_boss_reward,
+                act3_boss2=cfg.act3_boss2_reward,
                 win=cfg.win_reward,
                 key=cfg.key_reward,
                 act4=cfg.act4_reward,
@@ -998,6 +1063,8 @@ def main(argv=None):
             if cfg.combat_practice:
                 n = len(practice_recent)
                 completed = sum(not e['truncated'] for e in practice_recent)
+                synth_completed = [e for e in practice_recent if e.get('synthetic') and not e['truncated']]
+                bank_completed = [e for e in practice_recent if e.get('practice_source') == 'bank' and not e['truncated']]
                 row['practice'] = {
                     'pool_size': env.native.practice_pool_size,
                     'step_share': float(batch.practice.mean()),
@@ -1006,6 +1073,14 @@ def main(argv=None):
                     'mean_hp_lost': sum(e['hp_lost'] for e in practice_recent) / n if n else None,
                     'boss_share': sum(e['room'] == 'BOSS' for e in practice_recent) / n if n else None,
                     'elite_share': sum(e['room'] == 'ELITE' for e in practice_recent) / n if n else None,
+                    'synthetic_share': sum(bool(e.get('synthetic')) for e in practice_recent) / n if n else None,
+                    'synthetic_win_rate': (sum(e['won'] for e in synth_completed) / len(synth_completed)
+                                           if synth_completed else None),
+                    'bank_share': sum(e.get('practice_source') == 'bank' for e in practice_recent) / n if n else None,
+                    'bank_win_rate': (sum(e['won'] for e in bank_completed) / len(bank_completed)
+                                      if bank_completed else None),
+                    'synergy_share': sum(e.get('practice_source') == 'synergy' for e in practice_recent) / n if n else None,
+                    'random_share': sum(e.get('practice_source') == 'random' for e in practice_recent) / n if n else None,
                 }
                 for act, results in enumerate(practice_boss_results, start=1):
                     row['practice'][f'act{act}_boss_win_rate'] = sum(results) / len(results) if results else None
