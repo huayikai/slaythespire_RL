@@ -503,6 +503,8 @@ def make_env(cfg, n, training=False):
             practice['practice_bank_share'] = cfg.practice_bank_share
         if getattr(cfg, 'practice_deck_bank', None):
             practice['practice_deck_bank'] = cfg.practice_deck_bank
+        if getattr(cfg, 'practice_boss_chain', False):
+            practice['practice_boss_chain'] = True
         if cfg.practice_boss_damage_coef:
             practice['practice_boss_damage_coef'] = cfg.practice_boss_damage_coef
         if cfg.practice_hp_loss_coef is not None:
@@ -652,6 +654,8 @@ def parse_args(argv=None):
                    help='Share of synthetic practice decks drawn from --practice-deck-bank (e.g. 0.5-0.6)')
     p.add_argument('--practice-deck-bank', default=None,
                    help='External JSON/JSONL file or .run/.json.gz directory of real winning/Heart decks')
+    p.add_argument('--practice-boss-chain', action=argparse.BooleanOptionalAction, default=False,
+                   help='On A20 Act 3 Boss practice, chain directly into the second boss with remaining HP and potions')
     p.add_argument('--practice-boss-damage-coef', type=float, default=0.5,
                    help='Partial credit for enemy HP removed in lost Boss practice fights')
     p.add_argument('--practice-boss-win-bonus', type=float, default=None,
@@ -740,7 +744,7 @@ def parse_args(argv=None):
             'action_preview', 'dual_gae', 'macro_gae_lambda', 'macro_entropy_coef', 'card_entropy_coef', 'combat_practice',
             'full_run_fraction', 'practice_mode_embedding', 'practice_boss_fraction',
             'practice_act_weights', 'practice_mix_fraction', 'practice_synergy_share',
-            'practice_bank_share', 'practice_deck_bank',
+            'practice_bank_share', 'practice_deck_bank', 'practice_boss_chain',
             'practice_boss_damage_coef', 'practice_boss_win_bonus',
             'practice_net_hp_coef', 'practice_hp_loss_coef', 'target_kl', 'loop_cut', 'stall_turns',
             'eval_stall_turns', 'recycle', 'future_head', 'privileged', 'hl_detach', 'hl_coef', 'aux_coef',

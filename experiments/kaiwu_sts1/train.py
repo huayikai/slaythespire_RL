@@ -59,6 +59,7 @@ def make_env(cfg, n, training=False):
         practice_synergy_share=cfg.practice_synergy_share if practice_slots else 0.0,
         practice_bank_share=cfg.practice_bank_share if practice_slots else 0.0,
         practice_deck_bank=cfg.practice_deck_bank if practice_slots else None,
+        practice_boss_chain=bool(getattr(cfg, 'practice_boss_chain', False)) if practice_slots else False,
     )
 
 
@@ -184,6 +185,8 @@ def parse_args(argv):
                    help='Share of synthetic practice decks drawn from --practice-deck-bank (e.g. 0.5-0.6)')
     p.add_argument('--practice-deck-bank', default=None,
                    help='External JSON/JSONL file or .run/.json.gz directory of real winning/Heart decks')
+    p.add_argument('--practice-boss-chain', action=argparse.BooleanOptionalAction, default=False,
+                   help='On A20 Act 3 Boss practice, chain directly into the second boss with remaining HP and potions')
 
     p.add_argument('--rollout-steps', type=int, default=256)
     p.add_argument('--minibatch', type=int, default=2048)
