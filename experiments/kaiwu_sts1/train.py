@@ -41,6 +41,7 @@ def make_env(cfg, n, training=False):
         max_steps=cfg.max_episode_steps,
         final_act=cfg.final_act,
         floor_reward=cfg.floor_reward,
+        elite_reward=cfg.elite_reward,
         act1_boss_reward=cfg.act1_boss_reward,
         act2_boss_reward=cfg.act2_boss_reward,
         act3_boss_reward=cfg.act3_boss_reward,
@@ -135,6 +136,8 @@ def parse_args(argv):
     p.add_argument('--ascension', type=int, choices=range(21), default=0)
     p.add_argument('--final-act', action=argparse.BooleanOptionalAction, default=False)
     p.add_argument('--floor-reward', type=float, default=0.02)
+    p.add_argument('--elite-reward', type=float, default=0.0,
+                   help='Optional per-elite clean win shaping reward (e.g. 0.08 to break elite avoidance)')
     p.add_argument('--act1-boss-reward', type=float, default=0.5)
     p.add_argument('--act2-boss-reward', type=float, default=0.5)
     p.add_argument('--act3-boss-reward', type=float, default=1.5)
@@ -214,6 +217,8 @@ def parse_args(argv):
     p.add_argument('--value-coef', type=float, default=0.5)
     p.add_argument('--entropy-coef', type=float, default=0.01)
     p.add_argument('--macro-entropy-coef', type=float, default=0.05)
+    p.add_argument('--macro-explore', type=float, default=0.0,
+                   help='Forced uniform mixture exploration scale on out-of-combat full-run screens (e.g. 1.0)')
     p.add_argument('--card-entropy-coef', type=float, default=None,
                    help='Optional entropy weight for drafting/build screens (REWARDS/SHOP/BOSS_RELIC/out-of-combat CARD_SELECT)')
     p.add_argument('--max-grad-norm', type=float, default=1.0)
@@ -282,11 +287,11 @@ def parse_args(argv):
     if cfg.stall_turns < 0 or cfg.eval_stall_turns < 0:
         p.error('--stall-turns and --eval-stall-turns must be nonnegative')
     if any(not np.isfinite(value) or value < 0 for value in (
-            cfg.floor_reward, cfg.act1_boss_reward, cfg.act2_boss_reward, cfg.act3_boss_reward,
+            cfg.floor_reward, cfg.elite_reward, cfg.act1_boss_reward, cfg.act2_boss_reward, cfg.act3_boss_reward,
             cfg.act3_boss2_reward, cfg.win_reward, cfg.key_reward, cfg.act4_reward, cfg.heart_reward,
             cfg.hl_coef, cfg.aux_coef, cfg.fh_coef,
-            cfg.value_coef, cfg.entropy_coef, cfg.macro_entropy_coef)):
-        p.error('reward, aux, value and entropy coefficients must be nonnegative and finite')
+            cfg.value_coef, cfg.entropy_coef, cfg.macro_entropy_coef, cfg.macro_explore)):
+        p.error('reward, aux, value, entropy and explore coefficients must be nonnegative and finite')
     if cfg.card_entropy_coef is not None and (not np.isfinite(cfg.card_entropy_coef) or cfg.card_entropy_coef < 0):
         p.error('--card-entropy-coef must be nonnegative and finite')
     if not cfg.deck_pma:
@@ -380,13 +385,15 @@ def main(argv=None):
           f' (d={cfg.d_model}, L={cfg.layers}, score_heads={cfg.score_heads}, xattn={cfg.action_cross_attn},'
           f' pma={cfg.deck_pma}({cfg.pma_seeds},multi={cfg.pma_multi_token}), relic_tok={cfg.relic_tokens},'
           f' paper={cfg.paper_heads}, priv={cfg.privileged}, fh={cfg.future_head}, opt={cfg.optimizer},'
-          f' ema={cfg.ema_decay}, bf16={cfg.bf16 and device.type == "cuda"})', flush=True)
+          f' ema={cfg.ema_decay}, elite_r={cfg.elite_reward}, macro_exp={cfg.macro_explore},'
+          f' bf16={cfg.bf16 and device.type == "cuda"})', flush=True)
 
     board = SummaryWriter(str(out / 'tensorboard'), flush_secs=10) if SummaryWriter is not None else nullcontext()
     with (out / 'metrics.jsonl').open('w', encoding='utf-8') as log, board as writer:
         while step < cfg.total_steps:
             start = perf_counter()
-            obs, mask, last, episodes = batch.collect(env, model, obs, mask, device, bf16=cfg.bf16)
+            obs, mask, last, episodes = batch.collect(env, model, obs, mask, device, bf16=cfg.bf16,
+                                                      macro_explore=cfg.macro_explore)
             sampled = perf_counter()
             stats = optimize(model, optimizer, batch, last, cfg, device, rng,
                              own_clip=own_clip, muon=muon, fh_opt=fh_opt, forward_fn=forward_fn)

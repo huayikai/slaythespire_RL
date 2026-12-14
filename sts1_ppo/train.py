@@ -163,6 +163,20 @@ def guarded_step(model, optimizer, max_norm, own_clip=None, muon=None, fh_opt=No
     return gn.detach(), bad.float().detach()
 
 
+_MACRO_EXPLORE_BASE = np.zeros(len(N.SCREEN_NAMES), dtype=np.float32)
+for _scr, _p in (
+    ('BOSS_RELIC', 0.12),
+    ('REWARDS', 0.08),
+    ('SHOP', 0.05),
+    ('EVENT', 0.05),
+    ('REST', 0.05),
+    ('CARD_SELECT', 0.04),
+    ('MAP', 0.04),
+):
+    if _scr in SCREEN:
+        _MACRO_EXPLORE_BASE[SCREEN[_scr]] = _p
+
+
 class Rollout:
     def __init__(self, steps, n, action_preview=False, combat_practice=False, paper=False, use_privileged=True):
         shape = (steps, n)
@@ -174,6 +188,7 @@ class Rollout:
         self.rewards = np.empty(shape, dtype=np.float32)
         self.term = np.empty(shape, dtype=np.bool_)
         self.trunc = np.empty(shape, dtype=np.bool_)
+        self.explored = np.zeros(shape, dtype=np.bool_)
         self.trunc_values = np.zeros(shape, dtype=np.float32)
         self.previews = np.empty((*shape, N.N_ACTIONS, ACTION_PREVIEW_W), dtype=np.float32) if action_preview else None
         self.practice = np.empty(shape, dtype=np.bool_) if combat_practice else None
@@ -184,10 +199,12 @@ class Rollout:
         self.fight_result = np.empty(shape, dtype=np.int8) if paper else None
 
     @torch.no_grad()
-    def collect(self, env, model, obs, mask, device, bf16=False):
+    def collect(self, env, model, obs, mask, device, bf16=False, macro_explore=0.0):
         episodes = []
         model.eval()
         use_bf16 = bool(bf16) and device.type == 'cuda'
+        explore_scale = float(macro_explore)
+        explore_table = np.clip(_MACRO_EXPLORE_BASE * explore_scale, 0.0, 0.5).astype(np.float32)
         for t in range(len(self.obs)):
             # copy=False lets native buffers be reused. Snapshot before env.step().
             self.obs[t] = obs
@@ -208,8 +225,29 @@ class Rollout:
             with torch.autocast('cuda', dtype=torch.bfloat16, enabled=use_bf16):
                 logits, values = model(as_tensor(self.obs[t], device), mask_t, previews, practice, **kwargs)
             dist = distribution(logits, mask_t)
-            action = dist.sample()
-            logp = dist.log_prob(action)
+            if explore_scale > 0.0:
+                scr_np = np.clip(self.obs[t, :, SCREEN_COL].astype(np.int64), 0, len(N.SCREEN_NAMES) - 1)
+                n_legal_np = self.masks[t].sum(axis=1)
+                elig = (self.obs[t, :, BATTLE_COL] == 0) & (n_legal_np > 1)
+                if self.practice is not None:
+                    elig &= ~self.practice[t]
+                eps_np = np.where(elig, explore_table[scr_np], 0.0)
+                has_exp_np = eps_np > 0.0
+                self.explored[t] = has_exp_np
+                if has_exp_np.any():
+                    eps_t = as_tensor(eps_np, device)[:, None]
+                    unif = mask_t.float() / as_tensor(np.maximum(n_legal_np, 1).astype(np.float32), device)[:, None]
+                    beh_probs = ((1.0 - eps_t) * dist.probs + eps_t * unif).masked_fill(~mask_t, 0.0)
+                    beh_dist = torch.distributions.Categorical(probs=beh_probs, validate_args=False)
+                    action = beh_dist.sample()
+                    logp = beh_dist.log_prob(action)
+                else:
+                    action = dist.sample()
+                    logp = dist.log_prob(action)
+            else:
+                self.explored[t] = False
+                action = dist.sample()
+                logp = dist.log_prob(action)
             self.actions[t] = action.cpu().numpy()
             lv = torch.stack((logp, values.float()), dim=0).cpu().numpy()
             self.logps[t], self.values[t] = lv[0], lv[1]
@@ -269,6 +307,7 @@ def optimize(model, optimizer, batch, last, cfg, device, rng, *,
     total = batch.actions.size
     previews = None if batch.previews is None else batch.previews.reshape(total, N.N_ACTIONS, ACTION_PREVIEW_W)
     practice = None if batch.practice is None else batch.practice.ravel()
+    explored = batch.explored.ravel() if hasattr(batch, 'explored') else np.zeros(total, dtype=np.bool_)
     arrays = (batch.obs.reshape(total, N.OBS_SIZE), batch.masks.reshape(total, N.N_ACTIONS),
               batch.actions.ravel(), batch.logps.ravel(), advantage.ravel(), returns.ravel())
     paper = batch.paper
@@ -357,7 +396,9 @@ def optimize(model, optimizer, batch, last, cfg, device, rng, *,
                 skipped_steps += bad.double()
                 step_count += 1
             with torch.no_grad():
-                kl = (ratio - 1.0 - log_ratio).mean()
+                per_kl = ratio - 1.0 - log_ratio
+                on_pol = ~as_tensor(explored[idx], device)
+                kl = (per_kl * on_pol).sum() / on_pol.sum().clamp_min(1)
                 clipfrac = ((ratio - 1.0).abs() > cfg.clip).float().mean()
                 n_cur = len(idx)
                 sums += torch.stack((loss.detach(), policy_loss.detach(), value_loss.detach(),
@@ -384,6 +425,8 @@ def optimize(model, optimizer, batch, last, cfg, device, rng, *,
         stats.update(zip(('hl_loss', 'fight_outcome_loss', 'future_readout_loss'),
                          (paper_sums / max(samples, 1)).cpu().tolist()))
     stats['epochs_done'] = epoch + 1
+    if explored.any():
+        stats['macro_explore_frac'] = float(explored.mean())
     var = float(returns.var())
     stats['explained_variance'] = 1.0 - float((returns - batch.values).var()) / var if var > 1e-8 else None
     return stats
@@ -732,6 +775,8 @@ def parse_args(argv=None):
     p.add_argument('--max-grad-norm', type=float, default=1.0)
     p.add_argument('--bf16', action=argparse.BooleanOptionalAction, default=True,
                    help='Use bfloat16 autocast on CUDA during optimization')
+    p.add_argument('--macro-explore', type=float, default=0.0,
+                   help='Forced uniform mixture exploration scale on out-of-combat full-run screens (e.g. 1.0)')
     p.add_argument('--compile', action=argparse.BooleanOptionalAction, default=False,
                    help='Compile the training forward pass with torch.compile(dynamic=True)')
     p.add_argument('--log-every', type=int, default=10)
@@ -760,7 +805,7 @@ def parse_args(argv=None):
             'practice_net_hp_coef', 'practice_hp_loss_coef', 'target_kl', 'loop_cut', 'stall_turns',
             'eval_stall_turns', 'recycle', 'future_head', 'privileged', 'hl_detach', 'hl_coef', 'aux_coef',
             'fh_coef', 'optimizer', 'muon_lr', 'fh_lr', 'ema_decay', 'fight_end_center', 'grad_accum',
-            'bf16', 'compile', 'floor_reward', 'act1_boss_reward', 'act2_boss_reward',
+            'bf16', 'compile', 'macro_explore', 'floor_reward', 'act1_boss_reward', 'act2_boss_reward',
             'act3_boss_reward', 'act3_boss2_reward', 'win_reward', 'key_reward', 'act4_reward', 'heart_reward', 'tensorboard',
         )
         saved = {**{key: p.get_default(key) for key in new_defaults}, **state['config']}
@@ -1048,7 +1093,8 @@ def main(argv=None):
     with (out / 'metrics.jsonl').open('w', encoding='utf-8') as log, board as writer:
         while step < cfg.total_steps:
             start = perf_counter()
-            obs, mask, last, episodes = batch.collect(env, model, obs, mask, device, bf16=cfg.bf16)
+            obs, mask, last, episodes = batch.collect(env, model, obs, mask, device, bf16=cfg.bf16,
+                                                      macro_explore=getattr(cfg, 'macro_explore', 0.0))
             sampled = perf_counter()
             stats = optimize(model, optimizer, batch, last, cfg, device, rng,
                              own_clip=own_clip, muon=muon, fh_opt=fh_opt, forward_fn=forward_fn)

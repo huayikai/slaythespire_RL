@@ -8,7 +8,7 @@ from sts_rl import RewardConfig, StsVecEnv
 class AlphaDefectEnv(StsVecEnv):
     """StsVecEnv configured with AlphaDefect Ironclad milestone and combat-practice rewards."""
 
-    def __init__(self, *, final_act=False, floor_reward=0.02, act1_boss_reward=0.5, act2_boss_reward=0.5,
+    def __init__(self, *, final_act=False, floor_reward=0.02, elite_reward=0.0, act1_boss_reward=0.5, act2_boss_reward=0.5,
                  act3_boss_reward=1.5, act3_boss2_reward=2.0, win_reward=2.0,
                  key_reward=0.0, act4_reward=0.0, heart_reward=2.0, loop_cut=True, stall_turns=8, **kwargs):
         kwargs.setdefault('practice_boss_damage_coef', 0.5)
@@ -18,6 +18,7 @@ class AlphaDefectEnv(StsVecEnv):
         reward = replace(
             RewardConfig.alphadefect(act1_boss=act1_boss_reward, heart=heart_reward),
             floor=floor_reward,
+            elite=elite_reward,
             act2_boss=act2_boss_reward,
             act3_boss=act3_boss_reward,
             act3_boss2=act3_boss2_reward,
