@@ -17,7 +17,7 @@ from torch.nn import functional as F
 
 from sts_rl import StsVecEnv, RewardConfig, native as N, run_seed
 from sts_rl.rewards import combat_hp_lost
-from .model import (ACTION_PREVIEW_W, BATTLE_COL, LAYOUT, SCREEN, SCREEN_COL,
+from .model import (ACTION_PREVIEW_W, BATTLE_COL, CHOICE, LAYOUT, SCREEN, SCREEN_COL,
                     build_model, distribution, env_signature, policy_action_mask)
 
 
@@ -171,7 +171,6 @@ for _scr, _p in (
     ('EVENT', 0.05),
     ('REST', 0.05),
     ('CARD_SELECT', 0.04),
-    ('MAP', 0.04),
 ):
     if _scr in SCREEN:
         _MACRO_EXPLORE_BASE[SCREEN[_scr]] = _p
@@ -205,6 +204,9 @@ class Rollout:
         use_bf16 = bool(bf16) and device.type == 'cuda'
         explore_scale = float(macro_explore)
         explore_table = np.clip(_MACRO_EXPLORE_BASE * explore_scale, 0.0, 0.5).astype(np.float32)
+        c_start, c_rows, c_width = LAYOUT['choices']
+        boss_relic_scr = SCREEN['BOSS_RELIC']
+        relic_kind = CHOICE['RELIC']
         for t in range(len(self.obs)):
             # copy=False lets native buffers be reused. Snapshot before env.step().
             self.obs[t] = obs
@@ -235,8 +237,21 @@ class Rollout:
                 has_exp_np = eps_np > 0.0
                 self.explored[t] = has_exp_np
                 if has_exp_np.any():
+                    exp_mask_np = self.masks[t]
+                    br_rows = has_exp_np & (scr_np == boss_relic_scr)
+                    if br_rows.any():
+                        exp_mask_np = exp_mask_np.copy()
+                        kinds = self.obs[t, br_rows, c_start:c_start + c_rows * c_width:c_width].astype(np.int64)
+                        br_choices = exp_mask_np[br_rows, N.ACT_CHOOSE:N.ACT_CONFIRM]
+                        relic_only = br_choices & (kinds == relic_kind)
+                        has_relics = relic_only.any(axis=1)
+                        if has_relics.any():
+                            br_idx = np.flatnonzero(br_rows)[has_relics]
+                            exp_mask_np[br_idx] = False
+                            exp_mask_np[br_idx, N.ACT_CHOOSE:N.ACT_CONFIRM] = relic_only[has_relics]
                     eps_t = as_tensor(eps_np, device)[:, None]
-                    unif = mask_t.float() / as_tensor(np.maximum(n_legal_np, 1).astype(np.float32), device)[:, None]
+                    exp_mask_t = as_tensor(exp_mask_np, device).float()
+                    unif = exp_mask_t / exp_mask_t.sum(dim=1, keepdim=True).clamp_min(1.0)
                     beh_probs = ((1.0 - eps_t) * dist.probs + eps_t * unif).masked_fill(~mask_t, 0.0)
                     beh_dist = torch.distributions.Categorical(probs=beh_probs, validate_args=False)
                     action = beh_dist.sample()
