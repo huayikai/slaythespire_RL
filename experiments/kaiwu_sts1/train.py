@@ -25,6 +25,7 @@ MODEL = 'kaiwu_dag_film_qk'
 LOCKED_CONFIG = ('seed', 'character', 'ascension', 'final_act', 'd_model', 'layers', 'heads',
                  'score_heads', 'action_preview', 'paper_heads', 'future_head', 'privileged',
                  'hl_detach', 'action_cross_attn', 'deck_pma', 'pma_seeds',
+                 'relic_tokens', 'pma_multi_token',
                  'practice_fraction', 'num_envs',
                  'max_episode_steps', 'gamma', 'gae_lambda', 'dual_gae', 'macro_gae_lambda')
 
@@ -84,11 +85,13 @@ def evaluate_kaiwu(model, cfg, episodes, seed, device, ema=None):
         outcomes = [None] * n
         active = np.ones(n, dtype=bool)
         pending = n
+        use_bf16 = bool(getattr(cfg, 'bf16', False)) and device.type == 'cuda'
         while pending:
             mask = as_tensor(policy_action_mask(obs, info['mask']), device).bool()
             preview = as_tensor(env.action_previews(), device) if cfg.action_preview else None
-            logits, _ = eval_model(as_tensor(obs, device), mask, preview)
-            actions = logits.masked_fill(~mask, -torch.inf).argmax(dim=1).cpu().numpy()
+            with torch.autocast('cuda', dtype=torch.bfloat16, enabled=use_bf16):
+                logits, _ = eval_model(as_tensor(obs, device), mask, preview)
+            actions = logits.float().masked_fill(~mask, -torch.inf).argmax(dim=1).cpu().numpy()
             kinds = obs[:, choice_offset:choice_end].reshape(n, n_choices, choice_width)[:, :, 0]
             rewards = active & (obs[:, SCREEN_COL] == SCREEN['REWARDS'])
             choosing = (actions >= N.ACT_CHOOSE) & (actions < N.ACT_CONFIRM)
@@ -160,6 +163,10 @@ def parse_args(argv):
                    help='Enable Multi-Query Set-Attention Pooling (PMA) over piles, deck, and relics')
     p.add_argument('--pma-seeds', type=int, default=4,
                    help='Number of learned query seeds per pile when --deck-pma is enabled')
+    p.add_argument('--relic-tokens', action=argparse.BooleanOptionalAction, default=True,
+                   help='Feed each held relic as an individual token into the Transformer & Action Cross-Attention')
+    p.add_argument('--pma-multi-token', action=argparse.BooleanOptionalAction, default=True,
+                   help='Emit all PMA seed vectors for non-empty card piles as separate Transformer tokens')
     p.add_argument('--init-from-ema', action=argparse.BooleanOptionalAction, default=True,
                    help='When using --init-from, load EMA shadow weights if available in checkpoint')
     p.add_argument('--paper-heads', action=argparse.BooleanOptionalAction, default=True,
@@ -233,6 +240,8 @@ def parse_args(argv):
                 defaults.setdefault('privileged', False)
             defaults.setdefault('action_cross_attn', False)
             defaults.setdefault('deck_pma', False)
+            defaults.setdefault('relic_tokens', False)
+            defaults.setdefault('pma_multi_token', False)
         p.set_defaults(**defaults)
     cfg = p.parse_args(argv)
     cfg.model = MODEL
@@ -280,6 +289,8 @@ def parse_args(argv):
         p.error('reward, aux, value and entropy coefficients must be nonnegative and finite')
     if cfg.card_entropy_coef is not None and (not np.isfinite(cfg.card_entropy_coef) or cfg.card_entropy_coef < 0):
         p.error('--card-entropy-coef must be nonnegative and finite')
+    if not cfg.deck_pma:
+        cfg.pma_multi_token = False
     if not cfg.paper_heads:
         cfg.future_head = False
         cfg.privileged = False
@@ -310,6 +321,7 @@ def main(argv=None):
         bool(practice_slots), score_heads=cfg.score_heads,
         paper_heads=cfg.paper_heads, future_head=cfg.future_head, hl_detach=cfg.hl_detach,
         action_cross_attn=cfg.action_cross_attn, deck_pma=cfg.deck_pma, pma_seeds=cfg.pma_seeds,
+        relic_tokens=cfg.relic_tokens, pma_multi_token=cfg.pma_multi_token,
     ).to(device)
     if saved:
         upgraded, loaded_ema = load_kaiwu_weights(
@@ -366,15 +378,15 @@ def main(argv=None):
     (out / 'config.json').write_text(json.dumps(vars(cfg), indent=2), encoding='utf-8')
     print(f'{cfg.model} on {device}, {sum(p.numel() for p in model.parameters()):,} parameters'
           f' (d={cfg.d_model}, L={cfg.layers}, score_heads={cfg.score_heads}, xattn={cfg.action_cross_attn},'
-          f' pma={cfg.deck_pma}({cfg.pma_seeds}), paper={cfg.paper_heads},'
-          f' priv={cfg.privileged}, fh={cfg.future_head}, opt={cfg.optimizer},'
+          f' pma={cfg.deck_pma}({cfg.pma_seeds},multi={cfg.pma_multi_token}), relic_tok={cfg.relic_tokens},'
+          f' paper={cfg.paper_heads}, priv={cfg.privileged}, fh={cfg.future_head}, opt={cfg.optimizer},'
           f' ema={cfg.ema_decay}, bf16={cfg.bf16 and device.type == "cuda"})', flush=True)
 
     board = SummaryWriter(str(out / 'tensorboard'), flush_secs=10) if SummaryWriter is not None else nullcontext()
     with (out / 'metrics.jsonl').open('w', encoding='utf-8') as log, board as writer:
         while step < cfg.total_steps:
             start = perf_counter()
-            obs, mask, last, episodes = batch.collect(env, model, obs, mask, device)
+            obs, mask, last, episodes = batch.collect(env, model, obs, mask, device, bf16=cfg.bf16)
             sampled = perf_counter()
             stats = optimize(model, optimizer, batch, last, cfg, device, rng,
                              own_clip=own_clip, muon=muon, fh_opt=fh_opt, forward_fn=forward_fn)

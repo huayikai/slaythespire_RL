@@ -184,9 +184,10 @@ class Rollout:
         self.fight_result = np.empty(shape, dtype=np.int8) if paper else None
 
     @torch.no_grad()
-    def collect(self, env, model, obs, mask, device):
+    def collect(self, env, model, obs, mask, device, bf16=False):
         episodes = []
         model.eval()
+        use_bf16 = bool(bf16) and device.type == 'cuda'
         for t in range(len(self.obs)):
             # copy=False lets native buffers be reused. Snapshot before env.step().
             self.obs[t] = obs
@@ -204,12 +205,14 @@ class Rollout:
             if self.privileged is not None:
                 self.privileged[t] = env.native.critic_inputs()
                 kwargs['privileged'] = as_tensor(self.privileged[t], device)
-            logits, values = model(as_tensor(self.obs[t], device), mask_t, previews, practice, **kwargs)
+            with torch.autocast('cuda', dtype=torch.bfloat16, enabled=use_bf16):
+                logits, values = model(as_tensor(self.obs[t], device), mask_t, previews, practice, **kwargs)
             dist = distribution(logits, mask_t)
             action = dist.sample()
+            logp = dist.log_prob(action)
             self.actions[t] = action.cpu().numpy()
-            self.logps[t] = dist.log_prob(action).cpu().numpy()
-            self.values[t] = values.float().cpu().numpy()
+            lv = torch.stack((logp, values.float()), dim=0).cpu().numpy()
+            self.logps[t], self.values[t] = lv[0], lv[1]
             obs, reward, term, trunc, info = env.step(self.actions[t])
             self.rewards[t], self.term[t], self.trunc[t] = reward, term, trunc
             if self.paper:
@@ -221,14 +224,18 @@ class Rollout:
                 tail = {}
                 if self.privileged is not None:
                     tail['privileged'] = as_tensor(env.native.critic_inputs(final=True)[trunc], device)
-                self.trunc_values[t, trunc] = model.value(as_tensor(final_obs, device), mode, **tail).float().cpu().numpy()
+                with torch.autocast('cuda', dtype=torch.bfloat16, enabled=use_bf16):
+                    tv = model.value(as_tensor(final_obs, device), mode, **tail)
+                self.trunc_values[t, trunc] = tv.float().cpu().numpy()
             mask = info['mask']
             episodes.extend(info['episodes'])
         mode = None if self.practice is None else as_tensor(env.practice_mask(), device)
         tail = {}
         if self.privileged is not None:
             tail['privileged'] = as_tensor(env.native.critic_inputs(), device)
-        last_val = model.value(as_tensor(obs, device), mode, **tail).float().cpu().numpy()
+        with torch.autocast('cuda', dtype=torch.bfloat16, enabled=use_bf16):
+            lv_last = model.value(as_tensor(obs, device), mode, **tail)
+        last_val = lv_last.float().cpu().numpy()
         return obs, mask, last_val, episodes
 
     def targets(self, last, gamma, lam, macro_lam=None, fight_center=False):
@@ -456,11 +463,13 @@ def evaluate(model, cfg, episodes, seed, device, ema=None):
         outcomes = [None] * n
         active = np.ones(n, dtype=bool)
         pending = n
+        use_bf16 = bool(getattr(cfg, 'bf16', False)) and device.type == 'cuda'
         while pending:
             mask = as_tensor(policy_action_mask(obs, info['mask']), device).bool()
             preview = as_tensor(env.action_previews(), device) if getattr(cfg, 'action_preview', False) else None
-            logits, _ = eval_model(as_tensor(obs, device), mask, preview)
-            actions = logits.masked_fill(~mask, -torch.inf).argmax(dim=1).cpu().numpy()
+            with torch.autocast('cuda', dtype=torch.bfloat16, enabled=use_bf16):
+                logits, _ = eval_model(as_tensor(obs, device), mask, preview)
+            actions = logits.float().masked_fill(~mask, -torch.inf).argmax(dim=1).cpu().numpy()
             kinds = obs[:, choice_offset:choice_end].reshape(n, n_choices, choice_width)[:, :, 0]
             rewards = active & (obs[:, SCREEN_COL] == SCREEN['REWARDS'])
             choosing = (actions >= N.ACT_CHOOSE) & (actions < N.ACT_CONFIRM)
@@ -536,6 +545,8 @@ def model_from_config(cfg):
             action_cross_attn=bool(getattr(cfg, 'action_cross_attn', False)),
             deck_pma=bool(getattr(cfg, 'deck_pma', False)),
             pma_seeds=int(getattr(cfg, 'pma_seeds', 4)),
+            relic_tokens=bool(getattr(cfg, 'relic_tokens', False)),
+            pma_multi_token=bool(getattr(cfg, 'pma_multi_token', False)),
         )
         model.practice_critic = None
         return model
@@ -1037,7 +1048,7 @@ def main(argv=None):
     with (out / 'metrics.jsonl').open('w', encoding='utf-8') as log, board as writer:
         while step < cfg.total_steps:
             start = perf_counter()
-            obs, mask, last, episodes = batch.collect(env, model, obs, mask, device)
+            obs, mask, last, episodes = batch.collect(env, model, obs, mask, device, bf16=cfg.bf16)
             sampled = perf_counter()
             stats = optimize(model, optimizer, batch, last, cfg, device, rng,
                              own_clip=own_clip, muon=muon, fh_opt=fh_opt, forward_fn=forward_fn)

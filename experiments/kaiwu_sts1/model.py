@@ -105,7 +105,8 @@ class KaiwuPolicy(EntityPolicy):
 
     def __init__(self, d=256, layers=4, heads=4, action_preview=True, practice=False, score_heads=8,
                  paper_heads=False, future_head=False, hl_detach=False,
-                 action_cross_attn=False, deck_pma=False, pma_seeds=4):
+                 action_cross_attn=False, deck_pma=False, pma_seeds=4,
+                 relic_tokens=False, pma_multi_token=False):
         super().__init__(d, layers, heads, action_preview=action_preview, practice_mode_embedding=practice)
         self.d = d
         self.heads = heads
@@ -117,6 +118,8 @@ class KaiwuPolicy(EntityPolicy):
         self.action_cross_attn = bool(action_cross_attn)
         self.deck_pma = bool(deck_pma)
         self.pma_seeds_n = int(pma_seeds)
+        self.relic_tokens = bool(relic_tokens)
+        self.pma_multi_token = bool(pma_multi_token and self.deck_pma)
 
         # Match AlphaDefect's 4*d FFN width in Pre-LN Transformer.
         layer = nn.TransformerEncoderLayer(d, heads, 4 * d, dropout=0, batch_first=True, norm_first=True)
@@ -172,6 +175,17 @@ class KaiwuPolicy(EntityPolicy):
             self.pma_out = mlp(k_seeds * d, d, d)
             nn.init.zeros_(self.pma_out[-1].weight)
             nn.init.zeros_(self.pma_out[-1].bias)
+            if self.pma_multi_token:
+                self.pma_token_proj = mlp(d, d, d)
+                self.pma_seed_pos = nn.Parameter(torch.zeros(4, k_seeds, d))
+                nn.init.zeros_(self.pma_token_proj[-1].weight)
+                nn.init.zeros_(self.pma_token_proj[-1].bias)
+
+        # Individual relic tokens fed directly into Transformer & Action Cross-Attention.
+        if self.relic_tokens:
+            self.relic_token_proj = mlp(d, d, d)
+            nn.init.zeros_(self.relic_token_proj[-1].weight)
+            nn.init.zeros_(self.relic_token_proj[-1].bias)
 
         # Innovation A: Action-to-Entity Cross-Attention letting each legal action query all board tokens.
         if self.action_cross_attn:
@@ -330,22 +344,42 @@ class KaiwuPolicy(EntityPolicy):
         summary = summary.index_copy(0, map_idx, self.map_boss_summary(cur_summary).to(summary.dtype).unsqueeze(1))
         return dag_nodes, summary, is_map[:, None]
 
-    def _pma_pool(self, x, valid, pile_idx):
-        base = self.pool(x, valid, 7 + pile_idx)
+    def _sparse_pool(self, vx, row, valid, pile_idx):
+        """Sparse mean + PMA pooling over valid (non-padding) entries only."""
+        B = valid.size(0)
+        counts = valid.sum(dim=1, keepdim=True)
+        has_any = counts.squeeze(1) > 0
+        type_emb = self.type_embedding[7 + pile_idx]
+        count_term = counts.float().log1p() * self.pool_count[pile_idx]
+        if row.numel() == 0:
+            base = type_emb.unsqueeze(0).expand(B, -1) + count_term
+            if not self.deck_pma:
+                return base, None, has_any
+            pooled_norm = self.pma_norm(base.new_zeros(B, self.pma_seeds_n, self.d))
+            summary = base + self.pma_out(pooled_norm.reshape(B, self.pma_seeds_n * self.d)).to(base.dtype)
+            return summary, pooled_norm, has_any
+
+        vx_pool = vx + self.pool_item(vx).to(vx.dtype)
+        mean = vx.new_zeros(B, self.d).index_add(0, row, vx_pool) / counts.clamp_min(1).to(vx.dtype)
+        base = mean + type_emb.to(vx.dtype) + count_term.to(vx.dtype)
         if not self.deck_pma:
-            return base
-        q = self.pma_seeds[pile_idx].to(x.dtype)
-        k = self.pma_key(x)
-        v = self.pma_val(x)
-        attn = torch.einsum('kd,bld->bkl', q, k).float() * (self.d ** -0.5)
-        has_any = valid.any(dim=1, keepdim=True)
-        safe = valid[:, None, :].clone()
-        safe[:, :, 0] |= ~has_any
-        weights = attn.masked_fill(~safe, -torch.inf).softmax(dim=-1).to(v.dtype)
-        weights = weights * has_any[:, :, None].to(weights.dtype)
-        pooled = torch.einsum('bkl,bld->bkd', weights, v)
-        pooled = self.pma_norm(pooled).reshape(x.size(0), self.pma_seeds_n * self.d)
-        return base + self.pma_out(pooled).to(base.dtype)
+            return base, None, has_any
+
+        K = self.pma_seeds_n
+        q = self.pma_seeds[pile_idx]
+        k = self.pma_key(vx)
+        v = self.pma_val(vx)
+        logits = (k.float() @ q.float().T) * (self.d ** -0.5)
+        row_max = logits.new_full((B, K), -torch.inf)
+        row_max.scatter_reduce_(0, row[:, None].expand(-1, K), logits, reduce='amax', include_self=True)
+        w = (logits - row_max[row]).exp()
+        denom = w.new_zeros(B, K).index_add(0, row, w).clamp_min(1e-12)
+        w = (w / denom[row]).to(v.dtype)
+        wv = (w.unsqueeze(-1) * v.unsqueeze(1)).reshape(-1, K * self.d)
+        pooled = v.new_zeros(B, K * self.d).index_add(0, row, wv).reshape(B, K, self.d)
+        pooled_norm = self.pma_norm(pooled)
+        summary = base + self.pma_out(pooled_norm.reshape(B, K * self.d)).to(base.dtype)
+        return summary, pooled_norm, has_any
 
     def _action_cross_attend(self, keys, slots, valid, mask, row, action):
         counts = mask.sum(dim=1)
@@ -413,27 +447,68 @@ class KaiwuPolicy(EntityPolicy):
         choice_kinds = q[..., 0].long()
 
         piles = []
+        extra_tokens = []
+        extra_valids = []
+        B = obs.size(0)
         for i, name in enumerate(('draw', 'discard', 'exhaust', 'deck')):
             pile = block(obs, name)
-            cards = self.cards(pile[..., 0].long(), pile[..., 1].long())
-            cards = cards + self.pile_card_numbers(scaled(pile[..., 2:3]))
-            piles.append(self._pma_pool(cards, pile[..., 0] > 0, i))
+            p_ids = pile[..., 0].long()
+            p_valid = p_ids > 0
+            row, col = p_valid.nonzero(as_tuple=True)
+            if row.numel() > 0:
+                vx = self.cards(p_ids[row, col], pile[row, col, 1].long())
+                vx = vx + self.pile_card_numbers(scaled(pile[row, col, 2:3]))
+            else:
+                vx = None
+            summary, pooled_norm, has_any = self._sparse_pool(vx, row, p_valid, i)
+            piles.append(summary)
+            if self.pma_multi_token:
+                ptok = (pooled_norm + self.pma_token_proj(pooled_norm).to(pooled_norm.dtype)
+                        + self.pma_seed_pos[i].to(pooled_norm.dtype)
+                        + self.type_embedding[7 + i].to(pooled_norm.dtype))
+                extra_tokens.append(ptok)
+                extra_valids.append(has_any[:, None].expand(B, self.pma_seeds_n))
+
         relic = block(obs, 'relics')
-        relic_x = self.relics(relic[..., 0].long()) + self.relic_counter(scaled(relic[..., 1:2]))
-        piles.append(self._pma_pool(relic_x, relic[..., 0] > 0, 4))
+        r_ids = relic[..., 0].long()
+        r_valid = r_ids > 0
+        r_row, r_col = r_valid.nonzero(as_tuple=True)
+        if r_row.numel() > 0:
+            vr = self.relics(r_ids[r_row, r_col]) + self.relic_counter(scaled(relic[r_row, r_col, 1:2]))
+        else:
+            vr = None
+        r_summary, _, _ = self._sparse_pool(vr, r_row, r_valid, 4)
+        piles.append(r_summary)
+        if self.relic_tokens:
+            n_relic_slots = r_ids.size(1)
+            if r_row.numel() > 0:
+                vr_tok = vr + self.relic_token_proj(vr).to(vr.dtype) + self.type_embedding[11].to(vr.dtype)
+                rtok = vr_tok.new_zeros(B * n_relic_slots, self.d).index_copy(
+                    0, r_row * n_relic_slots + r_col, vr_tok
+                ).reshape(B, n_relic_slots, self.d)
+            else:
+                rtok = r_summary.new_zeros(B, n_relic_slots, self.d)
+            extra_tokens.append(rtok)
+            extra_valids.append(r_valid)
 
         core = (glob[:, None], player[:, None], enemy, hand_x, pots, orb_x, map_summary)
         core = [x + self.type_embedding[i] for i, x in enumerate(core)]
         valid = torch.cat((torch.ones_like(battle[:, None]), battle[:, None], monster_ids != 0,
                            hand_ids != 0, potion_ids != 0, orb_pos < cls[:, 2:3],
                            map_token_valid), dim=1)
-        tokens = torch.cat((*core, choices + self.type_embedding[12], torch.stack(piles, dim=1)), dim=1)
-        valid = torch.cat((valid, choice_valid, valid.new_ones((len(obs), len(piles)))), dim=1)
+        token_parts = [*core, choices + self.type_embedding[12], torch.stack(piles, dim=1), *extra_tokens]
+        valid_parts = [valid, choice_valid, valid.new_ones((B, len(piles))), *extra_valids]
+        tokens = torch.cat(token_parts, dim=1)
+        valid = torch.cat(valid_parts, dim=1)
         decision = screen_emb + self.decision_task(scaled(g[:, 26:29]))
         slots, state = self._context(tokens, valid, decision)
 
         sizes = [part.size(1) for part in core] + [choices.size(1), len(piles)]
-        _, _, enemy_ctx, hand_ctx, pot_ctx, _, _, choice_ctx, _ = slots.split(sizes, dim=1)
+        extra_len = sum(t.size(1) for t in extra_tokens)
+        if extra_len:
+            sizes.append(extra_len)
+        parts = slots.split(sizes, dim=1)
+        enemy_ctx, hand_ctx, pot_ctx, choice_ctx = parts[2], parts[3], parts[4], parts[7]
         return state, battle, (enemy_ctx, hand_ctx, pot_ctx, choice_ctx, hand[..., 4].bool(), potion_ids, choice_kinds, slots, valid)
 
     def forward(self, obs, mask, previews=None, practice=None, privileged=None, training_heads=False):
@@ -500,7 +575,7 @@ class KaiwuPolicy(EntityPolicy):
 _UPGRADE_HEAD_PREFIXES = (
     'combat_hl.', 'macro_hl.', 'hl_', 'combat_outcome.',
     'priv_', 'future_content', 'future_readout.', 'future_score.', 'future_target_std',
-    'pma_', 'xattn_',
+    'pma_', 'xattn_', 'relic_token_',
 )
 
 

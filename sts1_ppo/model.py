@@ -6,6 +6,7 @@ import json
 import numpy as np
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 from sts_rl import native as N
 
@@ -414,16 +415,22 @@ class EntityPolicy(nn.Module):
     def cards(self, ids, up):
         x = self.card_id(ids) + self.upgrade(up)
         if self.content_prior:
-            x = x + self._project_content('card')[up, ids].to(x.dtype)
+            table = self._project_content('card')
+            flat_ids = torch.where(ids.ne(0), up * table.size(1) + ids, 0)
+            x = x + F.embedding(flat_ids, table.reshape(-1, table.size(-1)).to(x.dtype), padding_idx=0)
         return x
 
     def potions(self, ids):
         x = self.potion_id(ids)
-        return x + self._project_content('potion')[ids].to(x.dtype) if self.content_prior else x
+        if self.content_prior:
+            x = x + F.embedding(ids, self._project_content('potion').to(x.dtype), padding_idx=0)
+        return x
 
     def relics(self, ids):
         x = self.relic_id(ids)
-        return x + self._project_content('relic')[ids].to(x.dtype) if self.content_prior else x
+        if self.content_prior:
+            x = x + F.embedding(ids, self._project_content('relic').to(x.dtype), padding_idx=0)
+        return x
 
     def _pool_mean(self, x, valid):
         row, col = valid.nonzero(as_tuple=True)
