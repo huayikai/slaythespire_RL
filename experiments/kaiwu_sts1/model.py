@@ -506,6 +506,10 @@ class KaiwuPolicy(EntityPolicy):
         sizes = [part.size(1) for part in core] + [choices.size(1), len(piles)]
         extra_len = sum(t.size(1) for t in extra_tokens)
         if extra_len:
+            # Pool global state over core + choices + 5 summary piles only, so extra
+            # relic/PMA tokens enrich self-attention & cross-attention without diluting state.
+            core_len = sum(sizes)
+            state = masked_mean(slots[:, :core_len], valid[:, :core_len]).to(slots.dtype) + decision.to(slots.dtype)
             sizes.append(extra_len)
         parts = slots.split(sizes, dim=1)
         enemy_ctx, hand_ctx, pot_ctx, choice_ctx = parts[2], parts[3], parts[4], parts[7]
