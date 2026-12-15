@@ -159,17 +159,23 @@ def _step_batch_gpu(
     device: torch.device,
     use_bf16: bool,
     temperature: float = 0.0,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    env_threads: int = 16,
+    need_outputs: bool = True,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray]:
     """Run one batched forward pass over a list of native.Env objects (single or dual model)."""
     n = len(envs)
-    obs = np.empty((n, N.OBS_SIZE), dtype=np.float32)
-    raw_mask = np.empty((n, N.N_ACTIONS), dtype=np.bool_)
-    previews = np.zeros((n, N.N_ACTIONS, ACTION_PREVIEW_W), dtype=np.float32)
-    for i, e in enumerate(envs):
-        obs[i] = e.observe()
-        raw_mask[i] = e.mask()
-        if obs[i, BATTLE_COL] != 0:
-            previews[i] = e.action_previews()
+    if hasattr(N, 'batch_observe'):
+        obs, raw_mask_u8, previews = N.batch_observe(envs, env_threads)
+        raw_mask = raw_mask_u8.view(np.bool_)
+    else:
+        obs = np.empty((n, N.OBS_SIZE), dtype=np.float32)
+        raw_mask = np.empty((n, N.N_ACTIONS), dtype=np.bool_)
+        previews = np.zeros((n, N.N_ACTIONS, ACTION_PREVIEW_W), dtype=np.float32)
+        for i, e in enumerate(envs):
+            obs[i] = e.observe()
+            raw_mask[i] = e.mask()
+            if obs[i, BATTLE_COL] != 0:
+                previews[i] = e.action_previews()
     mask = policy_action_mask(obs, raw_mask)
 
     obs_t = torch.as_tensor(obs, device=device)
@@ -181,21 +187,23 @@ def _step_batch_gpu(
         if not dual:
             logits_t, vals_t = combat_model(obs_t, mask_t, prev_t)
             logits_f = logits_t.float()
-            vals_f = vals_t.float()
+            vals_f = vals_t.float() if need_outputs else None
         else:
             logits_f = torch.empty((n, N.N_ACTIONS), dtype=torch.float32, device=device)
-            vals_f = torch.empty((n,), dtype=torch.float32, device=device)
+            vals_f = torch.empty((n,), dtype=torch.float32, device=device) if need_outputs else None
             in_b = obs[:, BATTLE_COL] != 0
             if in_b.any():
                 idx = np.flatnonzero(in_b)
                 l_b, v_b = combat_model(obs_t[idx], mask_t[idx], prev_t[idx])
                 logits_f[idx] = l_b.float()
-                vals_f[idx] = v_b.float()
+                if vals_f is not None:
+                    vals_f[idx] = v_b.float()
             if (~in_b).any():
                 idx = np.flatnonzero(~in_b)
                 l_m, v_m = macro_model(obs_t[idx], mask_t[idx], prev_t[idx])
                 logits_f[idx] = l_m.float()
-                vals_f[idx] = v_m.float()
+                if vals_f is not None:
+                    vals_f[idx] = v_m.float()
 
     logits_f = logits_f.masked_fill(~mask_t, -torch.inf)
     if temperature > 0.0:
@@ -203,7 +211,9 @@ def _step_batch_gpu(
         actions = torch.distributions.Categorical(probs=probs, validate_args=False).sample().cpu().numpy()
     else:
         actions = logits_f.argmax(dim=1).cpu().numpy()
-    return obs, mask, previews, logits_f.cpu().numpy(), vals_f.cpu().numpy(), actions
+    if need_outputs:
+        return obs, mask, previews, logits_f.cpu().numpy(), vals_f.cpu().numpy(), actions
+    return obs, mask, previews, None, None, actions
 
 
 def summarize_search_runs(episodes: list[dict], title: str = "Macro Search Run Summary") -> None:
@@ -272,8 +282,9 @@ def parse_args(argv=None):
     p.add_argument('--ascension', type=int, default=20)
     p.add_argument('--final-act', action=argparse.BooleanOptionalAction, default=False)
     p.add_argument('--character', default='ironclad')
-    p.add_argument('--concurrent-roots', type=int, default=96)
+    p.add_argument('--concurrent-roots', type=int, default=256)
     p.add_argument('--rollout-batch', type=int, default=2048, help='Max GPU batch size for parallel branch rollouts')
+    p.add_argument('--env-threads', type=int, default=16, help='OpenMP CPU threads for C++ batch_observe / batch_step')
     p.add_argument('--search-screens', default=','.join(DEFAULT_SEARCH_SCREENS),
                    help='Comma-separated macro screens to search')
     p.add_argument('--max-branches', type=int, default=8, help='Max unique candidate branches per macro decision')
@@ -323,9 +334,11 @@ def main(argv=None):
     print(f'Combat model: {args.checkpoint} (step={ckpt_step}) on {device}, bf16={use_bf16}', flush=True)
     if macro_model is not None:
         print(f'Macro  model: {args.macro_checkpoint} (step={macro_step})', flush=True)
+    has_batch_cpp = hasattr(N, 'batch_observe') and hasattr(N, 'batch_step')
     print(f'Searching {args.runs} A{args.ascension} runs | screens={[N.SCREEN_NAMES[i] for i in sorted(search_screen_ids)]}'
           f' | concurrent_roots={args.concurrent_roots} | rollout_batch={args.rollout_batch}'
-          f' | K={args.k_rollouts} | reseed={args.reseed} | horizon={args.horizon_floors} floors', flush=True)
+          f' | K={args.k_rollouts} | reseed={args.reseed} | horizon={args.horizon_floors} floors'
+          f' | cpp_omp_batch={has_batch_cpp} (threads={args.env_threads})', flush=True)
 
     n_conc = min(args.concurrent_roots, args.runs)
     next_seed = args.seed
@@ -417,63 +430,80 @@ def main(argv=None):
             roots[root_idx] = None
 
     while len(finished_episodes) < args.runs:
-        # 1) Step ready root envs when branch queue isn't already saturated
-        if len(active_branches) < args.rollout_batch:
+        # 1) Step ready root envs until branch queue saturates rollout_batch (or no ready roots left)
+        root_iters = 0
+        while len(active_branches) < args.rollout_batch and root_iters < 8:
             ready_indices = [i for i, r in enumerate(roots) if r is not None and r.waiting is None and not r.env.done]
-            if ready_indices:
-                ready_envs = [roots[i].env for i in ready_indices]
-                obs, mask, prevs, logits, vals, actions = _step_batch_gpu(
-                    ready_envs, combat_model, macro_model, device, use_bf16, temperature=0.0,
-                )
-                for j, ri in enumerate(ready_indices):
-                    slot = roots[ri]
-                    assert slot is not None
-                    in_battle = obs[j, BATTLE_COL] != 0
-                    scr_id = int(obs[j, SCREEN_COL])
-                    if (not in_battle) and (scr_id in search_screen_ids):
-                        groups = select_macro_branches(obs[j], mask[j], logits[j], scr_id, args.max_branches, rng)
-                        if len(groups) >= 2:
-                            k_worlds = args.k_rollouts
-                            world_seeds = [int(rng.integers(1, 1 << 62)) for _ in range(k_worlds)]
-                            dec = PendingDecision(
-                                obs=obs[j].copy(),
-                                mask=mask[j].copy(),
-                                screen_id=scr_id,
-                                groups=groups,
-                                scores=np.zeros((len(groups), k_worlds), dtype=np.float32),
-                                remaining=len(groups) * k_worlds,
-                            )
-                            slot.waiting = dec
-                            start_fl = int(slot.env.floor)
-                            for gi, (rep_act, _) in enumerate(groups):
-                                for wi, wseed in enumerate(world_seeds):
-                                    b_env = slot.env.clone()
-                                    b_env.record = False
-                                    if args.reseed:
-                                        b_env.reseed(wseed)
-                                    b_env.step(int(rep_act))
-                                    if b_env.done or b_env.floor >= start_fl + args.horizon_floors:
-                                        dec.scores[gi, wi] = branch_score(b_env, b_env.observe())
-                                        dec.remaining -= 1
-                                        total_branches_done += 1
-                                    else:
-                                        active_branches.append(BranchTask(
-                                            env=b_env, root_idx=ri, group_idx=gi, world_idx=wi,
-                                            start_floor=start_fl, steps_taken=1,
-                                        ))
-                            if dec.remaining == 0:
-                                _finish_decision(ri)
-                                _check_root_done(ri)
-                            continue
+            if not ready_indices:
+                break
+            root_iters += 1
+            ready_envs = [roots[i].env for i in ready_indices]
+            obs, mask, prevs, logits, vals, actions = _step_batch_gpu(
+                ready_envs, combat_model, macro_model, device, use_bf16,
+                temperature=0.0, env_threads=args.env_threads, need_outputs=True,
+            )
+            step_envs = []
+            step_acts = []
+            step_ris = []
+            for j, ri in enumerate(ready_indices):
+                slot = roots[ri]
+                assert slot is not None
+                in_battle = obs[j, BATTLE_COL] != 0
+                scr_id = int(obs[j, SCREEN_COL])
+                if (not in_battle) and (scr_id in search_screen_ids):
+                    groups = select_macro_branches(obs[j], mask[j], logits[j], scr_id, args.max_branches, rng)
+                    if len(groups) >= 2:
+                        k_worlds = args.k_rollouts
+                        world_seeds = [int(rng.integers(1, 1 << 62)) for _ in range(k_worlds)]
+                        dec = PendingDecision(
+                            obs=obs[j].copy(),
+                            mask=mask[j].copy(),
+                            screen_id=scr_id,
+                            groups=groups,
+                            scores=np.zeros((len(groups), k_worlds), dtype=np.float32),
+                            remaining=len(groups) * k_worlds,
+                        )
+                        slot.waiting = dec
+                        start_fl = int(slot.env.floor)
+                        for gi, (rep_act, _) in enumerate(groups):
+                            for wi, wseed in enumerate(world_seeds):
+                                b_env = slot.env.clone()
+                                b_env.record = False
+                                if args.reseed:
+                                    b_env.reseed(wseed)
+                                b_env.step(int(rep_act))
+                                if b_env.done or b_env.floor >= start_fl + args.horizon_floors:
+                                    dec.scores[gi, wi] = branch_score(b_env, b_env.observe())
+                                    dec.remaining -= 1
+                                    total_branches_done += 1
+                                else:
+                                    active_branches.append(BranchTask(
+                                        env=b_env, root_idx=ri, group_idx=gi, world_idx=wi,
+                                        start_floor=start_fl, steps_taken=1,
+                                    ))
+                        if dec.remaining == 0:
+                            _finish_decision(ri)
+                            _check_root_done(ri)
+                        continue
 
-                    # Not a searched macro decision: optionally record combat anchor, then advance root
-                    if in_battle and args.anchor_rate > 0 and len(anchor_obs) < args.max_anchors and rng.random() < args.anchor_rate:
-                        anchor_obs.append(obs[j].copy())
-                        anchor_mask.append(mask[j].copy())
-                        anchor_prev.append(prevs[j].copy())
-                        anchor_logits.append(logits[j].copy())
-                        anchor_val.append(float(vals[j]))
-                    slot.env.step(int(actions[j]))
+                # Not a searched macro decision: optionally record combat anchor, then advance root
+                if in_battle and args.anchor_rate > 0 and len(anchor_obs) < args.max_anchors and rng.random() < args.anchor_rate:
+                    anchor_obs.append(obs[j].copy())
+                    anchor_mask.append(mask[j].copy())
+                    anchor_prev.append(prevs[j].copy())
+                    anchor_logits.append(logits[j].copy())
+                    anchor_val.append(float(vals[j]))
+                step_envs.append(slot.env)
+                step_acts.append(int(actions[j]))
+                step_ris.append(ri)
+
+            if step_envs:
+                if has_batch_cpp:
+                    N.batch_step(step_envs, np.asarray(step_acts, dtype=np.int64), args.env_threads)
+                else:
+                    for e, a in zip(step_envs, step_acts):
+                        e.step(a)
+                for ri in step_ris:
                     _check_root_done(ri)
 
         # 2) Step a big GPU batch of active rollout branches
@@ -482,15 +512,24 @@ def main(argv=None):
             cur = active_branches[:batch_n]
             b_envs = [b.env for b in cur]
             _, _, _, _, _, b_acts = _step_batch_gpu(
-                b_envs, combat_model, macro_model, device, use_bf16, temperature=args.rollout_temp,
+                b_envs, combat_model, macro_model, device, use_bf16,
+                temperature=args.rollout_temp, env_threads=args.env_threads, need_outputs=False,
             )
             total_rollout_steps += batch_n
+            if has_batch_cpp:
+                done_arr, floor_arr = N.batch_step(b_envs, b_acts, args.env_threads)
+            else:
+                done_arr = np.empty(batch_n, dtype=np.uint8)
+                floor_arr = np.empty(batch_n, dtype=np.int32)
+                for i, (task, act) in enumerate(zip(cur, b_acts)):
+                    task.env.step(int(act))
+                    done_arr[i] = 1 if task.env.done else 0
+                    floor_arr[i] = task.env.floor
             survivors = []
-            for task, act in zip(cur, b_acts):
-                task.env.step(int(act))
+            for i, task in enumerate(cur):
                 task.steps_taken += 1
-                if (task.env.done
-                        or task.env.floor >= task.start_floor + args.horizon_floors
+                if (done_arr[i]
+                        or int(floor_arr[i]) >= task.start_floor + args.horizon_floors
                         or task.steps_taken >= args.max_branch_steps):
                     slot = roots[task.root_idx]
                     assert slot is not None and slot.waiting is not None
