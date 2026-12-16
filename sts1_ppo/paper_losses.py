@@ -70,9 +70,10 @@ def fight_end_center(obs, advantages, returns, term, trunc, combat_cut, gamma_la
             ):
                 t += 1
             last = t
-            # Center only fights that actually ended inside this rollout (not clipped by rollout boundary).
-            ended_inside = (last + 1 < steps and not battle[last + 1, slot]) or term[last, slot]
-            if ended_inside and not trunc[last, slot]:
+            # Center only WON fights that transition to out-of-combat inside this rollout
+            # (never deaths where next value is exact 0.0, and never rollout-clipped fights).
+            won_inside = (last + 1 < steps and not battle[last + 1, slot]) and not term[last, slot]
+            if won_inside and not trunc[last, slot]:
                 spans.append((slot, start, last, int(acts[start, slot])))
             t = last + 1
     by_act = {}
@@ -84,8 +85,9 @@ def fight_end_center(obs, advantages, returns, term, trunc, combat_cut, gamma_la
         if mean is None:
             continue
         weights = (gamma_lam ** np.arange(last - start, -1, -1, dtype=np.float32)) * mean
+        # Center policy advantages ONLY; NEVER subtract from `returns` (value targets),
+        # otherwise combat_value decouples from macro_value and drifts deeply negative!
         advantages[start:last + 1, slot] -= weights
-        returns[start:last + 1, slot] -= weights
 
 
 def compute_labels(batch, last, with_future):
