@@ -54,6 +54,9 @@ def make_env(cfg, n, training=False):
         stall_turns=cfg.stall_turns if training else cfg.eval_stall_turns,
         copy=False,
         characters=cfg.character,
+        start_share=float(getattr(cfg, 'start_share', 0.0)) if training else 0.0,
+        start_max=int(getattr(cfg, 'start_max', 0)) if training else 0,
+        thin_share=float(getattr(cfg, 'thin_share', 0.0)) if training else 0.0,
         practice_slots=practice_slots,
         practice_boss_fraction=cfg.practice_boss_fraction if practice_slots else None,
         practice_act_weights=tuple(cfg.practice_act_weights),
@@ -154,6 +157,12 @@ def parse_args(argv):
     p.add_argument('--loop-cut', action=argparse.BooleanOptionalAction, default=True)
     p.add_argument('--stall-turns', type=int, default=8)
     p.add_argument('--eval-stall-turns', type=int, default=20)
+    p.add_argument('--start-share', type=float, default=0.0,
+                   help='Training-only share of full runs starting with 1 random Rare + 2 Uncommon + up to start-max cards')
+    p.add_argument('--start-max', type=int, default=4,
+                   help='Max random start cards when --start-share > 0 (minimum 3 when triggered)')
+    p.add_argument('--thin-share', type=float, default=0.0,
+                   help='Training-only share of full runs starting with 2 Strikes and 2 Defends removed')
 
     p.add_argument('--d-model', type=int, default=256)
     p.add_argument('--layers', type=int, default=4)
@@ -286,6 +295,9 @@ def parse_args(argv):
         p.error('--ema-decay must be in [0, 1)')
     if cfg.stall_turns < 0 or cfg.eval_stall_turns < 0:
         p.error('--stall-turns and --eval-stall-turns must be nonnegative')
+    if (not 0 <= cfg.start_share <= 1 or not 0 <= cfg.thin_share <= 1
+            or cfg.start_share + cfg.thin_share > 1.0 + 1e-9 or cfg.start_max < 0):
+        p.error('--start-share and --thin-share must be in [0, 1] with sum <= 1 and --start-max >= 0')
     if any(not np.isfinite(value) or value < 0 for value in (
             cfg.floor_reward, cfg.elite_reward, cfg.act1_boss_reward, cfg.act2_boss_reward, cfg.act3_boss_reward,
             cfg.act3_boss2_reward, cfg.win_reward, cfg.key_reward, cfg.act4_reward, cfg.heart_reward,
@@ -386,6 +398,7 @@ def main(argv=None):
           f' pma={cfg.deck_pma}({cfg.pma_seeds},multi={cfg.pma_multi_token}), relic_tok={cfg.relic_tokens},'
           f' paper={cfg.paper_heads}, priv={cfg.privileged}, fh={cfg.future_head}, opt={cfg.optimizer},'
           f' ema={cfg.ema_decay}, elite_r={cfg.elite_reward}, macro_exp={cfg.macro_explore},'
+          f' start={cfg.start_share}(max={cfg.start_max}), thin={cfg.thin_share},'
           f' bf16={cfg.bf16 and device.type == "cuda"})', flush=True)
 
     board = SummaryWriter(str(out / 'tensorboard'), flush_secs=10) if SummaryWriter is not None else nullcontext()
