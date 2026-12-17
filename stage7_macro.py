@@ -1,21 +1,32 @@
 #!/usr/bin/env python3
 """A20H Ironclad | paired card/relic search -> macro distillation -> held-out A/B.
 Run from the training repository. This launcher never overwrites the PPO checkpoint.
-Example: python stage7_macro.py --gpus 1,2 --out runs_macro_a20h/s7_cards_v1
+Train: CUDA_VISIBLE_DEVICES=1 python stage7_macro.py --out runs_macro_a20h/stage7_cards_v1 --tensorboard
+Attach to an older run: python stage7_macro.py --out runs_macro_a20h/stage7_cards_v1 --tensorboard-only --port 6007
 """
 import argparse
 import concurrent.futures as futures
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
+import threading
+import time
 from collections import Counter
+from contextlib import contextmanager
 
 HERE = Path(__file__).resolve()
 sys.path.insert(0, str(Path.cwd()))
 BASE = "runs_a20/kaiwu6L_a20h_stage7_heart/latest.pt"
+# The previous launcher (66a3342, LF/CRLF) used identical workers and experiment settings.
+PRE_TENSORBOARD_HASHES = {
+    "8e1c91d8507c38f88a89c3952ada9ca09cf1d58d1f9ff854bef0e770d4402225",
+    "5fecfb6b5736419db11d9c8f13710142127a9b175e3edb920236012929569dab",
+}
 
 
 def write(path, obj):
@@ -46,10 +57,25 @@ def settings():
     p.add_argument("--eval-episodes", type=int, default=512)
     p.add_argument("--seed", type=int, default=730001)
     p.add_argument("--eval-seed", type=int, default=910001)
+    p.add_argument("--tensorboard", action=argparse.BooleanOptionalAction, default=True,
+                   help="Write live events to OUT/tensorboard (default: enabled)")
+    p.add_argument("--tensorboard-only", action="store_true",
+                   help="Import existing logs and follow the run without launching any workers")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--once", action="store_true", help="With --tensorboard-only, import once and exit")
+    mode.add_argument("--port", type=int, help="Also serve TensorBoard on localhost while running")
     p.add_argument("--smoke", action="store_true", help="Tiny end-to-end test, not an experiment")
     p.add_argument("--cpu", action="store_true", help="CPU testing only")
     p.add_argument("--worker", type=str, help=argparse.SUPPRESS)
     a = p.parse_args()
+    if not a.tensorboard and (a.tensorboard_only or a.port is not None):
+        p.error("--no-tensorboard conflicts with --tensorboard-only or --port")
+    if a.tensorboard_only:
+        if a.worker or not (a.out / "settings.json").is_file():
+            p.error("--tensorboard-only needs an existing Stage 7 --out with settings.json")
+        return a
+    if a.once:
+        p.error("--once requires --tensorboard-only")
     if a.smoke:
         a.runs, a.shard, a.k, a.batch, a.epochs, a.eval_episodes = 2, 2, 2, 32, 1, 2
     if min(a.runs, a.shard, a.batch, a.threads, a.epochs, a.eval_episodes) < 1 or a.k < 2:
@@ -257,17 +283,423 @@ def shards(a):
     return [a.out/"labels"/f"part_{i:03d}.pt" for i in range((a.runs+a.shard-1)//a.shard)]
 
 
+# TensorBoard reads the same logs for live training, reattaching and post-run imports.
+PROGRESS = re.compile(
+    r"\[\s*([\d.]+)s\]\s+runs=(\d+)/(\d+)\s+\(fl=([\d.]+), win=([\d.]+)%\)"
+    r"\s*\|\s*labels=(\d+)\s+\(sig=([\d.]+)%\)\s*\|\s*branches=(\d+)"
+    r"\s+\(active=(\d+)\)\s*\|\s*rollout_sps=([\d.]+)"
+)
+SAVED = re.compile(r"Saved (\d+) macro labels \(sig z>=1: ([\d.]+)%\)")
+EVAL = {
+    "act1_clear": "一幕通过率",
+    "act2_clear": "二幕通过率",
+    "act3_boss": "三幕 Boss 到达率",
+    "act4_reach": "第四幕到达率",
+    "heart_reach": "心脏到达率",
+    "heart_win": "心脏击杀率",
+    "stalled": "停滞率",
+    "truncated": "截断率",
+}
+LOSSES = {
+    "kl": "策略 KL",
+    "regret": "动作遗憾值",
+    "prior_kl": "原策略 KL",
+    "top1_opt": "显著样本首选命中率 (%)",
+    "val_loss": "价值损失",
+    "search_loss": "搜索损失",
+    "pol_loss": "策略损失",
+    "chosen_raw_regret": "所选动作原始遗憾值",
+    "chosen_shrunk_regret": "所选动作校正遗憾值",
+}
+
+
+def read_json(path):
+    try:
+        return json.loads(path.read_text(encoding="utf8"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def lines(path):
+    # The training process can be in the middle of a UTF-8 character or a JSON record.
+    try:
+        with path.open("rb") as stream:
+            for line in stream:
+                if line.endswith(b"\n"):
+                    yield line.decode("utf8", errors="replace").strip()
+    except FileNotFoundError:
+        return
+
+
+def rows(path):
+    for line in lines(path):
+        try:
+            yield json.loads(line)
+        except json.JSONDecodeError:
+            continue
+
+
+class Events:
+    """One TensorBoard run per series. Reattach without re-emitting old points."""
+
+    def __init__(self, directory):
+        from tensorboard.compat.proto.event_pb2 import Event
+        from tensorboard.compat.proto.summary_pb2 import Summary
+        from tensorboard.summary.writer.event_file_writer import EventFileWriter
+        from tensorboard.backend.event_processing.event_file_loader import RawEventFileLoader
+
+        self.Event, self.Summary, self.Writer = Event, Summary, EventFileWriter
+        self.path = directory
+        self.writers = {}
+        self.high = {}
+        for path in directory.glob("*/events.out.tfevents.*"):
+            for raw in RawEventFileLoader(str(path)).Load():
+                event = Event.FromString(raw)
+                for value in event.summary.value:
+                    key = (path.parent.name, value.tag)
+                    self.high[key] = max(self.high.get(key, -1), event.step)
+
+    def add(self, run, group, step, metrics):
+        values = []
+        for title, v in metrics.items():
+            tag = f"{group}/{title}"
+            if v is None or not math.isfinite(v) or step <= self.high.get((run, tag), -1):
+                continue
+            values.append(self.Summary.Value(tag=tag, simple_value=float(v)))
+        if not values:
+            return
+        if run not in self.writers:
+            self.writers[run] = self.Writer(str(self.path / run), flush_secs=5)
+        event = self.Event(wall_time=time.time(), step=step, summary=self.Summary(value=values))
+        self.writers[run].add_event(event)
+        for value in values:
+            self.high[run, value.tag] = step
+
+    def flush(self):
+        for writer in self.writers.values():
+            writer.flush()
+
+    def close(self):
+        for writer in self.writers.values():
+            writer.close()
+
+
+def log_search(events, path, expected):
+    # Each launcher shard appends attempts. Keep restarts separate on the charts.
+    step = attempt = completed = samples = labels = 0
+    run = path.stem
+    for line in lines(path):
+        if line.startswith("Searching "):
+            attempt += 1
+            step = completed = labels = 0
+            if attempt > 1:
+                run = f"{path.stem}_retry{attempt-1}"
+        m = PROGRESS.search(line)
+        if m:
+            elapsed, done, total, floor, win, labels, sig, branches, active, sps = map(float, m.groups())
+            step += 1
+            samples += 1
+            completed = int(done)
+            events.add(
+                run,
+                "01_搜索",
+                step,
+                {
+                    "分片进度 (%)": 100 * done / max(1, total),
+                    "已完成对局": done,
+                    "标签数": labels,
+                    "显著标签占比 (%)": sig,
+                    "已完成分支": branches,
+                    "活跃分支": active,
+                    "模拟速度 (步每秒)": sps,
+                    "耗时 (秒)": elapsed,
+                    "已结束对局平均楼层": floor if done else None,
+                    "已结束对局胜率 (%)": win if done else None,
+                },
+            )
+        m = SAVED.search(line)
+        if m:
+            completed = expected
+            samples += 1
+            labels = int(m[1])
+            events.add(
+                run,
+                "01_搜索",
+                step + 1,
+                {
+                    "分片进度 (%)": 100,
+                    "已完成对局": expected,
+                    "标签数": labels,
+                    "显著标签占比 (%)": float(m[2]),
+                },
+            )
+        if line.startswith("Labels by screen:"):
+            events.add(
+                run,
+                "01_搜索",
+                step + 1,
+                {
+                    "抓牌标签数" if k == "REWARDS" else "Boss 遗物标签数": int(n)
+                    for k, n in re.findall(r"'(REWARDS|BOSS_RELIC)':\s*(\d+)", line)
+                },
+            )
+    return Counter(samples=samples, completed=completed, labels=labels)
+
+
+def log_distillation(events, out):
+    for row in rows(out / "student" / "distill_metrics.jsonl"):
+        epoch = row["epoch"]
+        for prefix, run in (("train_", "train"), ("val_", "validation")):
+            stats = {}
+            for key, name in LOSSES.items():
+                v = row.get(prefix + key)
+                if v is not None:
+                    stats[name] = v * 100 if key == "top1_opt" else v
+            events.add(run, "02_蒸馏", epoch, stats)
+    best = read_json(out / "student" / "completed.json").get("best_epoch")
+    if best is not None:
+        events.add("overview", "02_蒸馏", best, {"最佳轮次": best})
+
+
+def percent(n, d):
+    return 100 * n / d if d else None
+
+
+def log_evaluation(events, path, run, expected):
+    # Episodes arrive in duration order within each vector batch. Wait for its
+    # completion before computing rates, otherwise short losses are overcounted.
+    counts = Counter()
+    for n, e in enumerate(rows(path), 1):
+        act = e["act"]
+        heart = next(
+            (r for r in e["path"] if r["act"] == 4 and r["room"] == "BOSS" and r["fought"]), None
+        )
+        counts.update(
+            act1_clear=act >= 2,
+            act2_clear=act >= 3,
+            act3_boss=e["floor"] >= 50,
+            act4_reach=act == 4,
+            heart_reach=bool(heart),
+            heart_win=act == 4 and e["won"],
+            stalled=e.get("stalled", False),
+            truncated=e.get("truncated", False),
+            floor=e["floor"],
+            choices=e["macro_choices"],
+            changed=e["macro_changed"],
+        )
+        if act == 4:
+            counts["cards"] += len(e["deck"])
+        if heart:
+            counts["hp"] += heart["hp_before"]
+            counts["low"] += heart["hp_before"] < 30
+            counts["heart_fight_wins"] += act == 4 and e["won"]
+        for offer in e.get("card_offers", []):
+            if len(offer["cards"]) == 3:
+                counts["offers"] += 1
+                counts["skips"] += offer.get("picked") is None
+        if n % 128 and n != expected:
+            continue
+        events.add(run, "03_整局对照", n, {f"{v} (%)": percent(counts[k], n) for k, v in EVAL.items()})
+        events.add(
+            run,
+            "03_整局对照",
+            n,
+            {
+                "平均楼层": counts["floor"] / n,
+                "心脏击杀数": counts["heart_win"],
+                "见到心脏后击杀率 (%)": percent(counts["heart_fight_wins"], counts["heart_reach"]),
+                "进入第四幕局数": counts["act4_reach"],
+                "见到心脏局数": counts["heart_reach"],
+            },
+        )
+        events.add(
+            run,
+            "04_构筑与资源",
+            n,
+            {
+                "第四幕平均牌数": (
+                    counts["cards"] / counts["act4_reach"] if counts["act4_reach"] else None
+                ),
+                "心脏战前平均血量": (
+                    counts["hp"] / counts["heart_reach"] if counts["heart_reach"] else None
+                ),
+                "心脏战前低于30血占比 (%)": percent(counts["low"], counts["heart_reach"]),
+                "三选一跳过率 (%)": percent(counts["skips"], counts["offers"]),
+                "选牌与遗物改选率 (%)": percent(counts["changed"], counts["choices"]),
+            },
+        )
+
+
+class Monitor:
+    def __init__(self, out):
+        self.out = out
+        self.settings = read_json(out / "settings.json")
+        if not all(k in self.settings for k in ("runs", "shard", "eval_episodes")):
+            raise ValueError(f"Expected stage7_macro.py settings in {out}/settings.json. Check --out.")
+        self.events = Events(out / "tensorboard")
+        self.stamps = {}
+        self.shards = {}
+
+    def changed(self, path):
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            return False
+        stamp = stat.st_mtime_ns, stat.st_size
+        if self.stamps.get(path) == stamp:
+            return False
+        self.stamps[path] = stamp
+        return True
+
+    def scan(self):
+        out, cfg, events = self.out, self.settings, self.events
+        # Read completion first. If this appears during a rename, scan again next tick.
+        result = read_json(out / "summary.json")
+        runs, shard = cfg["runs"], cfg["shard"]
+        for i, first in enumerate(range(0, runs, shard)):
+            path = out / "logs" / f"search_{i:03d}.log"
+            if self.changed(path):
+                self.shards[i] = log_search(events, path, min(shard, runs - first))
+        total = sum(self.shards.values(), Counter())
+        events.add(
+            "overview",
+            "00_总览",
+            total["samples"],
+            {
+                "搜索总进度 (%)": percent(total["completed"], runs),
+                "累计标签数": total["labels"],
+                "已完成搜索对局": total["completed"],
+            },
+        )
+        if self.changed(out / "student" / "distill_metrics.jsonl") or self.changed(
+            out / "student" / "completed.json"
+        ):
+            log_distillation(events, out)
+        for run in ("baseline", "swap"):
+            path = out / f"{run}.jsonl"
+            if not path.exists():
+                path = path.with_suffix(".partial")
+            if self.changed(path):
+                log_evaluation(events, path, run, cfg["eval_episodes"])
+        if result:
+            n = result["episodes_per_arm"]
+            events.add(
+                "overview",
+                "05_配对差值 (swap - baseline)",
+                n,
+                {
+                    f"{EVAL[k]} (百分点)": info["delta_pp"]
+                    for k, info in result["paired"].items()
+                    if k in EVAL
+                },
+            )
+        events.flush()
+        return bool(result)
+
+
+@contextmanager
+def single_writer(directory):
+    """An OS lock is released even if the watcher is killed. Never touch .active."""
+    directory.mkdir(exist_ok=True)
+    with (directory / ".writer.lock").open("a+b") as lock:
+        if not lock.tell():
+            lock.write(b"0")
+            lock.flush()
+        lock.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise RuntimeError(f"Cannot lock {directory}. Is a monitor already running?") from exc
+        yield
+
+
+def serve(directory, port):
+    from tensorboard import program
+
+    tb = program.TensorBoard()
+    tb.configure(
+        argv=[
+            "tensorboard",
+            "--logdir",
+            str(directory),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--reload_interval",
+            "5",
+        ]
+    )
+    print(f"TensorBoard: {tb.launch()}", flush=True)
+    return tb
+
+
+def monitor_run(a, stop=None):
+    """The launcher owns one writer. Older jobs can use the same code in attach mode."""
+    out = a.out.resolve()
+    directory = out / "tensorboard"
+    with single_writer(directory):
+        monitor = Monitor(out)
+        try:
+            finished = monitor.scan()
+            print(f"[tensorboard] {directory}", flush=True)
+            if a.once:
+                return
+            if a.port is not None:
+                try:
+                    serve(directory, a.port)
+                except Exception as exc:
+                    if stop is None:
+                        raise
+                    print(f"[tensorboard] Web server unavailable: {exc}. Still writing events.", file=sys.stderr)
+            while not finished:
+                if stop is None:
+                    time.sleep(5)
+                elif stop.wait(5):
+                    # Workers have flushed their files. Include the last batch and paired summary.
+                    monitor.scan()
+                    break
+                finished = monitor.scan()
+        finally:
+            monitor.events.close()
+    if stop is None and a.port is not None:
+        print("All metrics imported. Serving TensorBoard until Ctrl+C.", flush=True)
+        while True:
+            time.sleep(60)
+
+
+def record_events(a, stop):
+    # A logging failure must never cancel a long search or hide its training error.
+    try:
+        monitor_run(a, stop)
+    except Exception as exc:
+        print(f"[tensorboard] {exc}. Training continues. Use --tensorboard-only to backfill later.",
+              file=sys.stderr, flush=True)
+
+
 def launch(a):
     devices = [None] if a.gpus is None else [s.strip() for s in a.gpus.split(",")]
     if a.gpus is not None and (not all(s.isdigit() for s in devices) or len(set(devices))!=len(devices)):
         raise ValueError("Pass distinct GPU numbers like --gpus 1,2 or omit --gpus under CUDA_VISIBLE_DEVICES.")
     if a.cpu:
         devices = [None]
-    args = {k:v for k,v in vars(a).items() if k not in ("worker","out","checkpoint","gpus","threads")}
+    runtime = {"worker", "out", "checkpoint", "gpus", "threads", "tensorboard", "tensorboard_only",
+               "port", "once"}
+    args = {k:v for k,v in vars(a).items() if k not in runtime}
     args.update(checkpoint=str(a.checkpoint.resolve()),sha256=digest(a.checkpoint),
                 script_sha256=digest(HERE),screens=["clean_card_offer", "BOSS_RELIC"])
     if a.out.exists():
-        if not (a.out/"settings.json").exists() or json.loads((a.out/"settings.json").read_text(encoding="utf8"))!=args:
+        previous = read_json(a.out/"settings.json")
+        if previous.get("script_sha256") in PRE_TENSORBOARD_HASHES:
+            previous["script_sha256"] = args["script_sha256"]
+        if previous != args:
             raise ValueError("Output already exists with a different configuration. Choose a fresh --out.")
     a.out.mkdir(exist_ok=True, parents=True)
     (a.out/"labels").mkdir(exist_ok=True)
@@ -277,10 +709,18 @@ def launch(a):
         lock.mkdir()
     except FileExistsError:
         raise RuntimeError("Run already active or interrupted. Check workers before removing the empty .active directory.")
+    worker_env = os.environ.copy()
+    stop = threading.Event()
+    writer = None
     try:
         write(a.out/"settings.json",args)
+        if a.tensorboard:
+            # Keep the original GPU selection for workers only, even if TensorBoard imports TensorFlow.
+            os.environ["CUDA_VISIBLE_DEVICES"] = ""
+            writer = threading.Thread(target=record_events, args=(a, stop), name="tensorboard", daemon=True)
+            writer.start()
         def work(name, gpu):
-            env = os.environ.copy()
+            env = worker_env.copy()
             if gpu is not None:
                 env["CUDA_VISIBLE_DEVICES"] = gpu
             env.update(PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8", OMP_NUM_THREADS=str(a.threads))
@@ -309,12 +749,28 @@ def launch(a):
                 job.result()
         summarize(a)
     finally:
+        if writer is not None:
+            stop.set()
+            if writer.is_alive():
+                writer.join()
+            if "CUDA_VISIBLE_DEVICES" in worker_env:
+                os.environ["CUDA_VISIBLE_DEVICES"] = worker_env["CUDA_VISIBLE_DEVICES"]
+            else:
+                os.environ.pop("CUDA_VISIBLE_DEVICES", None)
         lock.rmdir()
 
 
 if __name__ == "__main__":
     args = settings()
-    if args.worker:
+    if args.tensorboard_only:
+        os.environ["CUDA_VISIBLE_DEVICES"] = ""
+        try:
+            monitor_run(args)
+        except KeyboardInterrupt:
+            pass
+        except (ImportError, ValueError, RuntimeError) as exc:
+            sys.exit(str(exc))
+    elif args.worker:
         setup(args)
         if args.worker.startswith("search_"):
             collect(args, int(args.worker.split("_")[1]))
