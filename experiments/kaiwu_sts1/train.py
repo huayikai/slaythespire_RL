@@ -358,6 +358,9 @@ def main(argv=None):
     recent = deque(maxlen=100)
     practice_recent = deque(maxlen=100)
     practice_boss_results = [deque(maxlen=100) for _ in range(4)]
+    practice_act4_chain = deque(maxlen=200)
+    practice_heart_chain = deque(maxlen=200)
+    practice_heart_direct = deque(maxlen=200)
     if saved and cfg.resume:
         optimizer.load_state_dict(saved['optimizer'])
         for group in optimizer.param_groups:
@@ -417,8 +420,15 @@ def main(argv=None):
             for ep in episodes:
                 if ep.get('practice'):
                     practice_recent.append(ep)
-                    if ep['room'] == 'BOSS' and not ep['truncated']:
-                        practice_boss_results[ep['act'] - 1].append(ep['won'])
+                    if not ep['truncated']:
+                        if ep.get('act4_chain'):
+                            practice_act4_chain.append(ep)
+                            if ep.get('act4_reached_heart'):
+                                practice_heart_chain.append(ep)
+                        elif ep['room'] == 'BOSS':
+                            practice_boss_results[ep['act'] - 1].append(ep['won'])
+                            if ep['act'] == 4:
+                                practice_heart_direct.append(ep)
                 else:
                     episodes_total += 1
                     summary = {key: ep[key] for key in ('act', 'floor', 'won', 'final_act', 'truncated', 'return', 'length')}
@@ -456,6 +466,28 @@ def main(argv=None):
                 for act, results in enumerate(practice_boss_results, start=1):
                     row['practice'][f'act{act}_boss_win_rate'] = sum(results) / len(results) if results else None
                     row['practice'][f'act{act}_boss_episodes'] = len(results)
+                if practice_act4_chain:
+                    n_c = len(practice_act4_chain)
+                    row['practice']['act4_chain_win_rate'] = sum(e['won'] for e in practice_act4_chain) / n_c
+                    row['practice']['shield_win_rate'] = sum(bool(e.get('act4_reached_heart')) for e in practice_act4_chain) / n_c
+                    row['practice']['shield_hp_loss'] = sum(e.get('shield_hp_loss', 0) for e in practice_act4_chain) / n_c
+                else:
+                    row['practice']['act4_chain_win_rate'] = None
+                    row['practice']['shield_win_rate'] = None
+                    row['practice']['shield_hp_loss'] = None
+                row['practice']['heart_direct_win_rate'] = (
+                    sum(e['won'] for e in practice_heart_direct) / len(practice_heart_direct)
+                    if practice_heart_direct else None
+                )
+                if practice_heart_chain:
+                    n_hc = len(practice_heart_chain)
+                    row['practice']['heart_chain_win_rate'] = sum(e['won'] for e in practice_heart_chain) / n_hc
+                    row['practice']['heart_entry_hp'] = sum(e.get('heart_entry_hp', 0) for e in practice_heart_chain) / n_hc
+                    row['practice']['heart_entry_potions'] = sum(e.get('heart_entry_potions', 0) for e in practice_heart_chain) / n_hc
+                else:
+                    row['practice']['heart_chain_win_rate'] = None
+                    row['practice']['heart_entry_hp'] = None
+                    row['practice']['heart_entry_potions'] = None
             final = step >= cfg.total_steps
             if final or update % cfg.save_every == 0:
                 checkpoint(out / 'latest.pt', model, optimizer, cfg, step, update, rng, device, recent,
