@@ -205,7 +205,7 @@ def parse_args(argv):
     p.add_argument('--practice-deck-bank', default=None,
                    help='External JSON/JSONL file or .run/.json.gz directory of real winning/Heart decks')
     p.add_argument('--practice-boss-chain', action=argparse.BooleanOptionalAction, default=False,
-                   help='On A20 Act 3 Boss practice, chain directly into the second boss with remaining HP and potions')
+                   help='On A20 Act 3 Boss (and Act 4 Shield & Spear) practice, chain directly into the second boss / The Heart with remaining HP and potions')
 
     p.add_argument('--rollout-steps', type=int, default=256)
     p.add_argument('--minibatch', type=int, default=2048)
