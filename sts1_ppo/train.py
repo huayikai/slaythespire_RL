@@ -300,7 +300,13 @@ class Rollout:
             floors = self.obs[..., LAYOUT['global'][0] + 3]
             turns = self.obs[..., LAYOUT['player'][0] + 4]
             combat_cut = np.zeros_like(battle)
-            new_fight = battle[1:] & (~battle[:-1] | (floors[1:] != floors[:-1]) | (turns[1:] < turns[:-1]))
+            # Keep GAE continuous across direct chained fights (A20 Act 3 Boss 1->2 and Act 4 S&S->Heart)
+            # so Heart / Boss 2 outcome advantages propagate back into Shield & Spear / Boss 1 decisions.
+            chained = (
+                battle[:-1] & battle[1:] & ~(self.term[:-1] | self.trunc[:-1])
+                & (floors[1:] > floors[:-1])
+            )
+            new_fight = battle[1:] & (~battle[:-1] | (((floors[1:] != floors[:-1]) | (turns[1:] < turns[:-1])) & ~chained))
             combat_cut[:-1] = on_map[1:] | new_fight
             advantages, returns = compute_dual_gae(self.rewards, self.values, next_values, self.term, self.trunc,
                                                    battle, combat_cut, gamma, lam, macro_lam)
