@@ -29,6 +29,93 @@ LOCKED_CONFIG = ('seed', 'character', 'ascension', 'final_act', 'd_model', 'laye
                  'practice_fraction', 'num_envs',
                  'max_episode_steps', 'gamma', 'gae_lambda', 'dual_gae', 'macro_gae_lambda')
 
+# Conditional draft pairs (key, has_card_A, offered_card_B) monitored on standard-start runs.
+COND_DRAFT_PAIRS = (
+    ('fnp_given_corr', 'Corruption', 'Feel No Pain'),
+    ('de_given_corr', 'Corruption', 'Dark Embrace'),
+    ('bp_given_de', 'Dark Embrace', 'Burning Pact'),
+    ('tg_given_de', 'Dark Embrace', 'True Grit'),
+    ('sw_given_fnp', 'Feel No Pain', 'Second Wind'),
+    ('corr_given_fnp', 'Feel No Pain', 'Corruption'),
+    ('pt_given_ev', 'Evolve', 'Power Through'),
+    ('ev_given_pt', 'Power Through', 'Evolve'),
+    ('sw_given_pt', 'Power Through', 'Second Wind'),
+    ('ent_given_bar', 'Barricade', 'Entrench'),
+    ('bs_given_bar', 'Barricade', 'Body Slam'),
+)
+SYNERGY_PRACTICE_GROUPS = ('exhaust', 'evolve', 'barricade', 'strength')
+
+
+def _base_card_name(name):
+    return str(name).rstrip('+')
+
+
+def _archetype_flags(deck):
+    cards = {_base_card_name(c) for c in deck}
+    exhaust_payoffs = cards & {'Corruption', 'Feel No Pain', 'Dark Embrace'}
+    exhaust_all = cards & {'Corruption', 'Feel No Pain', 'Dark Embrace', 'Burning Pact', 'True Grit', 'Second Wind'}
+    form_exhaust = bool(exhaust_payoffs) and len(exhaust_all) >= 2
+    form_evolve = ('Evolve' in cards) and bool(cards & {'Power Through', 'Reckless Charge', 'Wild Strike', 'Immolate', 'Fire Breathing'})
+    form_barricade = ('Barricade' in cards) and bool(cards & {'Entrench', 'Body Slam', 'Impervious'})
+    return form_exhaust, form_evolve, form_barricade
+
+
+def _conditional_draft_counts(ep):
+    """Per-episode conditional draft counts {key: [hit_with_A, tot_with_A, hit_no_A, tot_no_A]}."""
+    offers = ep.get('card_offers')
+    if not offers:
+        return {}
+    held = set()
+    for cid in ep.get('start_cards', ()):
+        if isinstance(cid, int) and 0 <= cid < len(N.CARD_NAMES):
+            held.add(_base_card_name(N.CARD_NAMES[cid]))
+        else:
+            held.add(_base_card_name(cid))
+    added = sorted(ep.get('cards_added', ()), key=lambda x: x.get('floor', 0))
+    add_i = 0
+    counts = {}
+    for offer in offers:
+        fl = offer.get('floor', 0)
+        while add_i < len(added) and added[add_i].get('floor', 0) < fl:
+            held.add(_base_card_name(added[add_i].get('card', '')))
+            add_i += 1
+        offered = {_base_card_name(c) for c in offer.get('cards', ())}
+        picked = _base_card_name(offer['picked']) if offer.get('picked') else None
+        for key, card_a, card_b in COND_DRAFT_PAIRS:
+            if card_b in offered:
+                c = counts.get(key)
+                if c is None:
+                    c = [0, 0, 0, 0]
+                    counts[key] = c
+                if card_a in held:
+                    c[1] += 1
+                    if picked == card_b:
+                        c[0] += 1
+                else:
+                    c[3] += 1
+                    if picked == card_b:
+                        c[2] += 1
+        if picked:
+            held.add(picked)
+    return counts
+
+
+def _summarize_conditional_drafts(window):
+    totals = {key: [0, 0, 0, 0] for key, _, _ in COND_DRAFT_PAIRS}
+    for ep_counts in window:
+        for key, vals in ep_counts.items():
+            t = totals[key]
+            t[0] += vals[0]
+            t[1] += vals[1]
+            t[2] += vals[2]
+            t[3] += vals[3]
+    out = {}
+    for key, _, _ in COND_DRAFT_PAIRS:
+        h_a, n_a, h_no, n_no = totals[key]
+        out[f'{key}_yes'] = (h_a / n_a) if n_a >= 5 else None
+        out[f'{key}_no'] = (h_no / n_no) if n_no >= 5 else None
+    return out
+
 
 def make_env(cfg, n, training=False):
     practice_slots = 0
@@ -57,6 +144,7 @@ def make_env(cfg, n, training=False):
         start_share=float(getattr(cfg, 'start_share', 0.0)) if training else 0.0,
         start_max=int(getattr(cfg, 'start_max', 0)) if training else 0,
         thin_share=float(getattr(cfg, 'thin_share', 0.0)) if training else 0.0,
+        synergy_start_share=float(getattr(cfg, 'synergy_start_share', 0.0)) if training else 0.0,
         practice_slots=practice_slots,
         practice_boss_fraction=cfg.practice_boss_fraction if practice_slots else None,
         practice_act_weights=tuple(cfg.practice_act_weights),
@@ -163,6 +251,8 @@ def parse_args(argv):
                    help='Max random start cards when --start-share > 0 (minimum 3 when triggered)')
     p.add_argument('--thin-share', type=float, default=0.0,
                    help='Training-only share of full runs starting with 2 Strikes and 2 Defends removed')
+    p.add_argument('--synergy-start-share', type=float, default=0.0,
+                   help='Training-only share of full runs starting with curated archetype synergy pair (60%%) or single core seed (40%%)')
 
     p.add_argument('--d-model', type=int, default=256)
     p.add_argument('--layers', type=int, default=4)
@@ -295,9 +385,9 @@ def parse_args(argv):
         p.error('--ema-decay must be in [0, 1)')
     if cfg.stall_turns < 0 or cfg.eval_stall_turns < 0:
         p.error('--stall-turns and --eval-stall-turns must be nonnegative')
-    if (not 0 <= cfg.start_share <= 1 or not 0 <= cfg.thin_share <= 1
-            or cfg.start_share + cfg.thin_share > 1.0 + 1e-9 or cfg.start_max < 0):
-        p.error('--start-share and --thin-share must be in [0, 1] with sum <= 1 and --start-max >= 0')
+    if (not 0 <= cfg.start_share <= 1 or not 0 <= cfg.thin_share <= 1 or not 0 <= cfg.synergy_start_share <= 1
+            or cfg.start_share + cfg.thin_share + cfg.synergy_start_share > 1.0 + 1e-9 or cfg.start_max < 0):
+        p.error('--start-share, --thin-share and --synergy-start-share must be in [0, 1] with sum <= 1 and --start-max >= 0')
     if any(not np.isfinite(value) or value < 0 for value in (
             cfg.floor_reward, cfg.elite_reward, cfg.act1_boss_reward, cfg.act2_boss_reward, cfg.act3_boss_reward,
             cfg.act3_boss2_reward, cfg.win_reward, cfg.key_reward, cfg.act4_reward, cfg.heart_reward,
@@ -356,11 +446,16 @@ def main(argv=None):
 
     step = update = episodes_total = 0
     recent = deque(maxlen=100)
+    recent_standard = deque(maxlen=200)
+    recent_syn_single = deque(maxlen=200)
+    recent_syn_pair = deque(maxlen=200)
+    draft_standard = deque(maxlen=400)
     practice_recent = deque(maxlen=100)
     practice_boss_results = [deque(maxlen=100) for _ in range(4)]
     practice_act4_chain = deque(maxlen=200)
     practice_heart_chain = deque(maxlen=200)
     practice_heart_direct = deque(maxlen=200)
+    practice_syn_groups = {g: deque(maxlen=100) for g in SYNERGY_PRACTICE_GROUPS}
     if saved and cfg.resume:
         optimizer.load_state_dict(saved['optimizer'])
         for group in optimizer.param_groups:
@@ -402,6 +497,7 @@ def main(argv=None):
           f' paper={cfg.paper_heads}, priv={cfg.privileged}, fh={cfg.future_head}, opt={cfg.optimizer},'
           f' ema={cfg.ema_decay}, elite_r={cfg.elite_reward}, macro_exp={cfg.macro_explore},'
           f' start={cfg.start_share}(max={cfg.start_max}), thin={cfg.thin_share},'
+          f' syn_start={cfg.synergy_start_share},'
           f' bf16={cfg.bf16 and device.type == "cuda"})', flush=True)
 
     board = SummaryWriter(str(out / 'tensorboard'), flush_secs=10) if SummaryWriter is not None else nullcontext()
@@ -421,6 +517,9 @@ def main(argv=None):
                 if ep.get('practice'):
                     practice_recent.append(ep)
                     if not ep['truncated']:
+                        syn_g = ep.get('synergy_group')
+                        if syn_g in practice_syn_groups:
+                            practice_syn_groups[syn_g].append(bool(ep['won']))
                         if ep.get('act4_chain'):
                             practice_act4_chain.append(ep)
                             if ep.get('act4_reached_heart'):
@@ -434,13 +533,60 @@ def main(argv=None):
                     summary = {key: ep[key] for key in ('act', 'floor', 'won', 'final_act', 'truncated', 'return', 'length')}
                     summary['stalled'] = bool(ep.get('stalled', False))
                     summary['path'] = [room for room in ep['path'] if room['room'] == 'BOSS']
+                    curr = int(ep.get('start_curriculum', 0))
+                    summary['start_curriculum'] = curr
+                    f_ex, f_ev, f_bar = _archetype_flags(ep.get('deck', ()))
+                    summary['form_exhaust'] = f_ex
+                    summary['form_evolve'] = f_ev
+                    summary['form_barricade'] = f_bar
                     recent.append(summary)
+                    if curr == 0:
+                        recent_standard.append(summary)
+                        draft_standard.append(_conditional_draft_counts(ep))
+                    elif curr == 3:
+                        recent_syn_single.append(summary)
+                    elif curr == 4:
+                        recent_syn_pair.append(summary)
             train_stats = summarize(recent)
             train_stats['episodes_total'] = episodes_total
+            if recent_standard:
+                n_std = len(recent_standard)
+                train_stats['standard_episodes'] = n_std
+                train_stats['standard_win_rate'] = sum(e['won'] for e in recent_standard) / n_std
+                train_stats['standard_mean_floor'] = sum(e['floor'] for e in recent_standard) / n_std
+                train_stats['standard_act4_reach_rate'] = sum(e['act'] >= 4 for e in recent_standard) / n_std
+                train_stats['std_form_exhaust'] = sum(e['form_exhaust'] for e in recent_standard) / n_std
+                train_stats['std_form_evolve'] = sum(e['form_evolve'] for e in recent_standard) / n_std
+                train_stats['std_form_barricade'] = sum(e['form_barricade'] for e in recent_standard) / n_std
+            else:
+                train_stats['standard_episodes'] = 0
+                train_stats['standard_win_rate'] = None
+                train_stats['standard_mean_floor'] = None
+                train_stats['standard_act4_reach_rate'] = None
+                train_stats['std_form_exhaust'] = None
+                train_stats['std_form_evolve'] = None
+                train_stats['std_form_barricade'] = None
+            train_stats['synergy_single_episodes'] = len(recent_syn_single)
+            train_stats['synergy_single_win_rate'] = (
+                sum(e['won'] for e in recent_syn_single) / len(recent_syn_single) if recent_syn_single else None
+            )
+            train_stats['synergy_single_mean_floor'] = (
+                sum(e['floor'] for e in recent_syn_single) / len(recent_syn_single) if recent_syn_single else None
+            )
+            train_stats['synergy_pair_episodes'] = len(recent_syn_pair)
+            train_stats['synergy_pair_win_rate'] = (
+                sum(e['won'] for e in recent_syn_pair) / len(recent_syn_pair) if recent_syn_pair else None
+            )
+            train_stats['synergy_pair_mean_floor'] = (
+                sum(e['floor'] for e in recent_syn_pair) / len(recent_syn_pair) if recent_syn_pair else None
+            )
+            draft_stats = _summarize_conditional_drafts(draft_standard) if draft_standard else {}
             stats['learning_rate'] = optimizer.param_groups[0]['lr']
             speed = {'steps_per_second': batch.actions.size / (perf_counter() - start),
                      'rollout_steps_per_second': batch.actions.size / (sampled - start)}
             row = {'step': step, 'update': update, **speed, 'train': train_stats, **stats}
+            if draft_stats:
+                row['draft'] = draft_stats
             if practice_slots:
                 n_p = len(practice_recent)
                 completed = sum(not e['truncated'] for e in practice_recent)
@@ -463,6 +609,9 @@ def main(argv=None):
                     'synergy_share': sum(e.get('practice_source') == 'synergy' for e in practice_recent) / n_p if n_p else None,
                     'random_share': sum(e.get('practice_source') == 'random' for e in practice_recent) / n_p if n_p else None,
                 }
+                for g in SYNERGY_PRACTICE_GROUPS:
+                    res = practice_syn_groups[g]
+                    row['practice'][f'synergy_{g}_wr'] = sum(res) / len(res) if res else None
                 for act, results in enumerate(practice_boss_results, start=1):
                     row['practice'][f'act{act}_boss_win_rate'] = sum(results) / len(results) if results else None
                     row['practice'][f'act{act}_boss_episodes'] = len(results)
@@ -503,6 +652,8 @@ def main(argv=None):
                 write_scalars(writer, 'speed', speed, step)
                 if practice_slots:
                     write_scalars(writer, 'practice', row['practice'], step)
+                if 'draft' in row:
+                    write_scalars(writer, 'draft', row['draft'], step)
                 if 'eval' in row:
                     write_scalars(writer, 'eval', row['eval'], step)
             if final or update == 1 or update % cfg.log_every == 0 or 'eval' in row:
