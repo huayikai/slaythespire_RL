@@ -324,6 +324,8 @@ def parse_args(argv):
     p.add_argument('--bf16', action=argparse.BooleanOptionalAction, default=True)
     p.add_argument('--compile', action=argparse.BooleanOptionalAction, default=False)
     p.add_argument('--save-every', type=int, default=50)
+    p.add_argument('--keep-every-steps', type=int, default=20_000_000,
+                   help='Save non-overwritten milestone checkpoints (ckpt_XXXm.pt) every N env steps (0 = disable)')
     p.add_argument('--log-every', type=int, default=10)
     p.add_argument('--eval-every', type=int, default=100)
     p.add_argument('--eval-episodes', type=int, default=128)
@@ -385,6 +387,8 @@ def parse_args(argv):
         p.error('--ema-decay must be in [0, 1)')
     if cfg.stall_turns < 0 or cfg.eval_stall_turns < 0:
         p.error('--stall-turns and --eval-stall-turns must be nonnegative')
+    if cfg.keep_every_steps < 0:
+        p.error('--keep-every-steps must be nonnegative')
     if (not 0 <= cfg.start_share <= 1 or not 0 <= cfg.thin_share <= 1 or not 0 <= cfg.synergy_start_share <= 1
             or cfg.start_share + cfg.thin_share + cfg.synergy_start_share > 1.0 + 1e-9 or cfg.start_max < 0):
         p.error('--start-share, --thin-share and --synergy-start-share must be in [0, 1] with sum <= 1 and --start-max >= 0')
@@ -501,6 +505,8 @@ def main(argv=None):
           f' bf16={cfg.bf16 and device.type == "cuda"})', flush=True)
 
     board = SummaryWriter(str(out / 'tensorboard'), flush_secs=10) if SummaryWriter is not None else nullcontext()
+    keep_every = int(getattr(cfg, 'keep_every_steps', 0))
+    next_keep_step = ((step // keep_every) + 1) * keep_every if keep_every > 0 else 0
     with (out / 'metrics.jsonl').open('w', encoding='utf-8') as log, board as writer:
         while step < cfg.total_steps:
             start = perf_counter()
@@ -641,6 +647,14 @@ def main(argv=None):
             if final or update % cfg.save_every == 0:
                 checkpoint(out / 'latest.pt', model, optimizer, cfg, step, update, rng, device, recent,
                            episodes_total, muon=muon, fh_opt=fh_opt, ema=ema)
+            if keep_every > 0 and step >= next_keep_step:
+                tag = f'{next_keep_step // 1_000_000:03d}m' if next_keep_step % 1_000_000 == 0 else f'{next_keep_step}'
+                ckpt_path = out / f'ckpt_{tag}.pt'
+                checkpoint(ckpt_path, model, optimizer, cfg, step, update, rng, device, recent,
+                           episodes_total, muon=muon, fh_opt=fh_opt, ema=ema)
+                print(f'Saved milestone checkpoint: {ckpt_path} (step={step:,})', flush=True)
+                while next_keep_step <= step:
+                    next_keep_step += keep_every
             if cfg.eval_episodes and (final or (cfg.eval_every and update % cfg.eval_every == 0)):
                 row['eval'] = evaluate_kaiwu(model, cfg, cfg.eval_episodes, cfg.eval_seed, device, ema=ema)
             line = json.dumps(row, allow_nan=False)
